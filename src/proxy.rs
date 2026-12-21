@@ -331,16 +331,33 @@ pub async fn serve(
     listener: TcpListener,
     allow_direct: bool,
 ) -> Result<(), String> {
-    stats.running.store(true, Ordering::SeqCst);
+    serve_with_accept(stats, allow_direct, || listener.accept()).await
+}
+
+async fn serve_with_accept<F>(
+    stats: Arc<Stats>,
+    allow_direct: bool,
+    mut accept: impl FnMut() -> F,
+) -> Result<(), String>
+where
+    F: std::future::Future<Output = std::io::Result<(TcpStream, SocketAddr)>>,
+{
+    use std::io::ErrorKind;
+
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     *stats.shutdown.lock().unwrap() = Some(shutdown_tx);
+    // A Stop immediately after observing running=true must reach this listener.
+    stats.running.store(true, Ordering::SeqCst);
     let mut tasks = tokio::task::JoinSet::new();
 
-    loop {
+    const FIRST_RETRY: Duration = Duration::from_millis(50);
+    let mut retry_delay = FIRST_RETRY;
+    let result = loop {
         tokio::select! {
-            result = listener.accept() => {
+            result = accept() => {
                 match result {
                     Ok((stream, peer)) => {
+                        retry_delay = FIRST_RETRY;
                         let s = stats.clone();
                         s.note_peer(peer);
                         s.active.fetch_add(1, Ordering::Relaxed);
@@ -350,23 +367,39 @@ pub async fn serve(
                             s.active.fetch_sub(1, Ordering::Relaxed);
                         });
                     }
-                    Err(error) => {
-                        stats.running.store(false, Ordering::SeqCst);
-                        return Err(format!("Accept failed: {}", error));
+                    // A queued client can disappear before accept. Ending the
+                    // listener here also stops Android's foreground service.
+                    Err(error) if matches!(
+                        error.kind(),
+                        ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset
+                            | ErrorKind::Interrupted | ErrorKind::WouldBlock
+                            | ErrorKind::TimedOut | ErrorKind::NetworkUnreachable
+                            | ErrorKind::NetworkDown | ErrorKind::HostUnreachable
+                    ) => {
+                        stats.note(format!("Временная ошибка приёма подключения, повторяем: {error}"));
+                        // Bound retry frequency even if the OS keeps returning errors.
+                        tokio::select! {
+                            _ = shutdown_rx.changed() => break Ok(()),
+                            _ = tokio::time::sleep(retry_delay) => {
+                                retry_delay = (retry_delay * 2).min(Duration::from_secs(2));
+                            }
+                        }
                     }
+                    Err(error) => break Err(format!("Accept failed: {error}")),
                 }
             }
-            _ = shutdown_rx.changed() => break,
+            _ = shutdown_rx.changed() => break Ok(()),
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
         }
-    }
+    };
 
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
     stats.active.store(0, Ordering::Relaxed);
     stats.ws.store(0, Ordering::Relaxed);
+    *stats.shutdown.lock().unwrap() = None;
     stats.running.store(false, Ordering::SeqCst);
-    Ok(())
+    result
 }
 
 // -- SOCKS5 -----------------------------------------------------------------
@@ -1481,6 +1514,89 @@ mod tests {
 
         stats.stop();
         let _ = server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn aborted_accept_keeps_the_listener_available_for_the_next_client() {
+        let listener = bind(ListenConfig::loopback(0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stats = Stats::new();
+        let server_stats = stats.clone();
+        let server = tokio::spawn(async move {
+            let mut failure = Some(std::io::ErrorKind::ConnectionAborted);
+            let listener = &listener;
+            serve_with_accept(server_stats, false, || {
+                let failure = failure.take();
+                async move {
+                    match failure {
+                        Some(kind) => Err(kind.into()),
+                        None => listener.accept().await,
+                    }
+                }
+            })
+            .await
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut reply = [0; 2];
+        tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply, [0x05, 0x00]);
+        assert!(stats.running.load(Ordering::SeqCst));
+        assert_eq!(stats.total.load(Ordering::Relaxed), 1);
+        assert!(stats
+            .drain_events()
+            .iter()
+            .any(|event| event.contains("Временная ошибка приёма")));
+
+        stats.stop();
+        server.await.unwrap().unwrap();
+        assert_eq!(stats.active.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_interrupts_the_accept_retry_delay() {
+        let stats = Stats::new();
+        let server_stats = stats.clone();
+        let server = tokio::spawn(serve_with_accept(server_stats, false, || {
+            std::future::ready(Err(std::io::ErrorKind::ConnectionReset.into()))
+        }));
+        while !stats.running.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+        stats.stop();
+        tokio::time::timeout(Duration::from_millis(1), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!stats.running.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn fatal_accept_errors_still_report_failure_and_clean_up_clients() {
+        let listener = bind(ListenConfig::loopback(0)).await.unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut pending = Some(listener.accept().await.unwrap());
+        let stats = Stats::new();
+        let result = serve_with_accept(stats.clone(), false, || {
+            std::future::ready(
+                pending
+                    .take()
+                    .ok_or_else(|| std::io::ErrorKind::InvalidInput.into()),
+            )
+        })
+        .await;
+        assert!(result.unwrap_err().starts_with("Accept failed:"));
+        assert_eq!(stats.total.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.active.load(Ordering::Relaxed), 0);
+        assert!(!stats.running.load(Ordering::SeqCst));
+        assert!(stats.shutdown.lock().unwrap().is_none());
     }
 
     #[tokio::test]
