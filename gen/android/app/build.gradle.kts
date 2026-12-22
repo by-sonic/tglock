@@ -12,6 +12,36 @@ val tauriProperties = Properties().apply {
         propFile.inputStream().use { load(it) }
     }
 }
+val appVersion: String? = tauriProperties.getProperty("tauri.android.versionName")
+
+// The permanent signing key lives outside the repository. Without it (a fork,
+// another machine) the release build falls back to the local debug key: it
+// installs and runs, but cannot update a published APK. See docs/ANDROID.md.
+val signing = Properties().apply {
+    val file = File(System.getProperty("user.home"), ".tglock/signing.properties")
+    if (file.exists()) file.inputStream().use { load(it) }
+}
+
+/**
+ * 2.0.0-beta.24 -> 20000024, 2.0.0-rc.1 -> 20000501, 2.0.0 -> 20000999.
+ *
+ * Tauri ignores the prerelease part, so every 2.0.0 beta would share one
+ * versionCode and Android could not tell an update from a downgrade.
+ */
+fun versionCodeOf(version: String): Int {
+    val match = Regex("""(\d{1,2})\.(\d{1,2})\.(\d{1,2})(?:-(beta|rc)\.(\d{1,3}))?""").matchEntire(version)
+        ?: throw GradleException("No versionCode rule for version $version")
+    val (major, minor, patch, stage, number) = match.destructured
+    if (stage.isNotEmpty() && number.toInt() !in 1..498) {
+        throw GradleException("Prerelease number must be 1..498: $version")
+    }
+    val build = when (stage) {
+        "beta" -> number.toInt()
+        "rc" -> 500 + number.toInt()
+        else -> 999
+    }
+    return ((major.toInt() * 100 + minor.toInt()) * 100 + patch.toInt()) * 1000 + build
+}
 
 android {
     compileSdk = 36
@@ -22,8 +52,18 @@ android {
         applicationId = "com.bysonic.tglock"
         minSdk = 24
         targetSdk = 36
-        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
-        versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
+        versionCode = appVersion?.let { versionCodeOf(it) } ?: 1
+        versionName = appVersion ?: "1.0"
+    }
+    signingConfigs {
+        if (signing.isNotEmpty()) {
+            create("release") {
+                storeFile = File(signing.getProperty("storeFile"))
+                storePassword = signing.getProperty("storePassword")
+                keyAlias = signing.getProperty("keyAlias")
+                keyPassword = signing.getProperty("keyPassword")
+            }
+        }
     }
     buildTypes {
         getByName("debug") {
@@ -39,6 +79,7 @@ android {
             }
         }
         getByName("release") {
+            signingConfig = signingConfigs.getByName(if (signing.isEmpty()) "debug" else "release")
             isMinifyEnabled = true
             proguardFiles(
                 *fileTree(".") { include("**/*.pro") }

@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   apk:
-    name: Android ${{ matrix.arch }} debug APK
+    name: Android ${{ matrix.arch }} APK
     strategy:
       fail-fast: false
       matrix:
@@ -40,7 +40,8 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-      - uses: android-actions/setup-android@v3
+      # This job holds the signing key, so third-party actions are pinned by commit.
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
         with:
           packages: platform-tools
           log-accepted-android-sdk-licenses: false
@@ -48,35 +49,93 @@ jobs:
         run: |
           sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;28.0.13004108"
           echo "NDK_HOME=$ANDROID_HOME/ndk/28.0.13004108" >> "$GITHUB_ENV"
-      - uses: dtolnay/rust-toolchain@1.88.0
+          echo "$ANDROID_HOME/build-tools/36.0.0" >> "$GITHUB_PATH"
+      - uses: dtolnay/rust-toolchain@b0370f15e7a32973a9170f1a645263f87c5f1d19 # 1.88.0
         with:
+          toolchain: 1.88.0
           targets: ${{ matrix.rust-target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: android-${{ matrix.target }}
+          key: android-release-${{ matrix.target }}
       - name: Install frontend dependencies
         run: npm ci
+      # Pull requests from forks do not see secrets: they build with a throwaway
+      # debug key. main never does, because releases take their APK from it.
+      - name: Restore the permanent signing key
+        id: key
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE" ] || [ -z "$PASSWORD" ]; then
+            if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+              echo "::error::Signing secrets are missing: this APK could not update the published one"
+              exit 1
+            fi
+            echo "::warning::No signing secrets: this APK has a throwaway key and cannot update the published one"
+            exit 0
+          fi
+          umask 077
+          mkdir -p ~/.tglock
+          base64 -d <<< "$KEYSTORE" > ~/.tglock/tglock-release.p12
+          cat > ~/.tglock/signing.properties <<EOF
+          storeFile=$HOME/.tglock/tglock-release.p12
+          storePassword=$PASSWORD
+          keyAlias=tglock
+          keyPassword=$PASSWORD
+          EOF
+          echo "permanent=true" >> "$GITHUB_OUTPUT"
       # Tauri regenerates only ignored machine-specific Gradle glue. The
       # checked-in Activity, service, manifest and Gradle project stay intact.
       - name: Build installable APK with the bundled frontend
         run: |
           chmod +x gen/android/gradlew
-          npm run tauri -- android build --debug --apk --target ${{ matrix.target }} --ci
-      - name: Check APK signature and packaged Rust engine
+          npm run tauri -- android build --apk --target ${{ matrix.target }} --ci
+          version=$(node -p "require('./tauri.conf.json').version")
+          mkdir -p apk/current
+          cp gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk \
+            "apk/current/TGLock_${version}_android-${{ matrix.arch }}.apk"
+      # The same sources one version later, to install over the first APK.
+      - name: Build the next version for the update test
+        if: matrix.arch == 'x86_64'
         run: |
-          apk=$(find gen/android/app/build/outputs/apk -name '*.apk' -print -quit)
-          test -n "$apk"
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
-          unzip -l "$apk" | grep 'lib/${{ matrix.abi }}/libtglock_lib.so'
+          next=$(node -p "require('./tauri.conf.json').version.replace(/\d+$/, n => +n + 1)")
+          npm run tauri -- android build --apk --target ${{ matrix.target }} --ci --config "{\"version\":\"$next\"}"
+          mkdir -p apk/update
+          cp gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk \
+            "apk/update/TGLock_${next}_android-${{ matrix.arch }}.apk"
+      - name: Check signing certificate, release mode and packaged Rust engine
+        env:
+          PERMANENT: ${{ steps.key.outputs.permanent }}
+        run: |
+          for apk in apk/*/*.apk; do
+            ls -l "$apk"
+            apksigner verify --print-certs "$apk" > certs.txt
+            cat certs.txt
+            aapt2 dump badging "$apk" > badging.txt
+            head -1 badging.txt
+            if grep application-debuggable badging.txt; then exit 1; fi
+            unzip -l "$apk" | grep 'lib/${{ matrix.abi }}/libtglock_lib.so'
+            if [ "$PERMANENT" = true ]; then
+              grep -Fx "Signer #1 certificate SHA-256 digest: $(cat gen/android/signing-cert.sha256)" certs.txt
+            fi
+          done
       - uses: actions/upload-artifact@v4
         with:
-          name: tglock-android-${{ matrix.arch }}-debug
-          path: gen/android/app/build/outputs/apk/**/*.apk
+          name: tglock-android-${{ matrix.arch }}
+          path: apk/current/*.apk
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        if: matrix.arch == 'x86_64'
+        with:
+          name: tglock-android-x86_64-update
+          path: apk/update/*.apk
           if-no-files-found: error
           retention-days: 14
 
   emulator:
-    name: Android 15 emulator smoke
+    name: Android 15 emulator smoke and update
     needs: apk
     runs-on: ubuntu-22.04
     timeout-minutes: 25
@@ -84,8 +143,12 @@ jobs:
       - uses: actions/checkout@v6
       - uses: actions/download-artifact@v4
         with:
-          name: tglock-android-x86_64-debug
-          path: emulator-apk
+          name: tglock-android-x86_64
+          path: apk/current
+      - uses: actions/download-artifact@v4
+        with:
+          name: tglock-android-x86_64-update
+          path: apk/update
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -105,7 +168,7 @@ jobs:
           ram-size: 4096M
           disable-animations: true
           emulator-options: -no-window -no-snapshot -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-          script: timeout 420 python3 scripts/android_smoke.py emulator-apk
+          script: timeout 600 python3 scripts/android_smoke.py apk/current apk/update
       - uses: actions/upload-artifact@v4
         if: always()
         with:
