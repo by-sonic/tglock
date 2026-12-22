@@ -4,19 +4,29 @@ Issue #9 is implemented as a Tauri Android application sharing the current Rust
 proxy engine and UI with the desktop application. The old Android PR scaffold is
 retained, but its stale engine and desktop code are not imported.
 
-## Install a test APK
+## Install and update
 
-Open this PR's **Android APK** check, then the workflow run's **Artifacts** section.
-Download `tglock-android-arm64-debug`, unzip it, and install the `.apk` on an
-ARM64 Android 7.0+ device. GitHub requires signing in to download CI artifacts.
-No compiler or Android Studio is needed on the phone. The artifact expires after
-14 days; maintainers can rerun the workflow to create a fresh build.
+Download `TGLock_<version>_android-arm64.apk` from
+[Releases](https://github.com/by-sonic/tglock/releases) and open it on an ARM64
+Android 7.0+ device. The app does not update itself: install a newer APK over the
+old one. Settings and the proxy secret stay, so Telegram keeps working with the
+link it already has.
 
-This is an automatically debug-signed test build, not a Play Store release.
-Different CI runs can use different debug signing keys: if Android rejects an
-update because the signatures differ, uninstall the previous test build first.
-Uninstalling deletes settings and changes the proxy secret, so reconnect Telegram
-with the new link. A future production release needs a stable signing key.
+**Coming from 2.0.0-beta.24 or older, uninstall the old version one last time.**
+Each of those APKs was signed with its own throwaway key, and Android refuses to
+install a differently signed app over them. Uninstalling deletes settings and the
+proxy secret, so connect Telegram again with the new link. Every later version is
+signed with one permanent key.
+
+To check that an APK is genuine, compare the certificate printed by
+`apksigner verify --print-certs` with
+[`gen/android/signing-cert.sha256`](../gen/android/signing-cert.sha256).
+
+Unreleased builds are in the **Artifacts** section of each **Android APK** workflow
+run (`tglock-android-arm64`, kept for 14 days, GitHub sign-in required). A build of
+a pull request from a fork has a throwaway key and cannot update a released APK.
+
+First start:
 
 1. Open TGLock and press **Включить защиту**.
 2. Accept the proxy in Telegram when prompted. If opening Telegram fails, return
@@ -50,17 +60,22 @@ report-copy control includes only counters, port, route and mode.
 ## Build and verification
 
 CI uses Java 17, Android SDK 36, NDK 28, Rust 1.88, and the locked npm/Rust
-manifests. `npm run tauri -- android build --debug --apk --target aarch64 --ci`
-bundles the frontend inside a signed APK; no development web server is required.
-CI verifies the signature and the presence of each architecture's Rust library.
+manifests. `npm run tauri -- android build --apk --target aarch64 --ci`
+bundles the frontend inside a signed release APK; no development web server is
+required. CI verifies the signing certificate, that the APK is not debuggable, and
+the presence of each architecture's Rust library.
 The x86_64 build is installed on an Android 15 emulator. The bounded smoke checks
 Activity launch, process survival, and crash/ANR logs. When UIAutomator exposes
 the WebView buttons, it also checks Start, five seconds in the background, removal
 from Recents, Stop, restart, and explicit force-stop/relaunch. It verifies the
 foreground service and
 performs a real SOCKS5 greeting through ADB port forwarding to the Rust listener.
+It then saves a non-default port in the settings form, installs a second APK one
+version later over the running app, and requires the same proxy secret, the same
+settings and a listener on the saved port. Both APKs come from the same sources;
+only their versions differ.
 If buttons are inaccessible after a bounded wait, CI explicitly reports the
-lifecycle checks as skipped; a launch-only pass is not lifecycle evidence.
+lifecycle and update checks as skipped; a launch-only pass is not evidence of either.
 `android-emulator-smoke-evidence-attempt-N` (one per run attempt) retains the
 exact result, timed steps, UI dumps, service state, logcat and, on failure, a
 screenshot. The emulator is the AOSP image without Play services; foreign
@@ -71,9 +86,23 @@ and listener effects are then asserted with the same strictness. This does not t
 behavior, Telegram connectivity, or a physical phone.
 
 Checked-in `gen/android` contains the native source and Gradle wrapper. Tauri's
-machine-specific generated glue, SDK paths, native build output and signing files
-remain ignored. Run the same build command locally after installing Tauri's
+machine-specific generated glue, SDK paths and native build output remain ignored.
+Run the same build command locally after installing Tauri's
 [Android prerequisites](https://v2.tauri.app/start/prerequisites/#android).
+
+### Signing key and versionCode
+
+`gen/android/app/build.gradle.kts` signs release builds with the key described in
+`~/.tglock/signing.properties` (`storeFile`, `storePassword`, `keyAlias`,
+`keyPassword`). Without that file it uses the local debug key: the APK works but
+cannot update a released one. CI writes the same file from the repository secrets
+`ANDROID_KEYSTORE_BASE64` and `ANDROID_KEYSTORE_PASSWORD`; only pull requests may
+build without them. The key and its password are never committed. Losing them means
+that every user has to uninstall the app once more, so keep an offline copy.
+
+`versionCode` is derived from the app version: `2.0.0-beta.24` is 20000024,
+`2.0.0-rc.1` is 20000501, `2.0.0` is 20000999. The build fails for a version outside
+the `X.Y.Z`, `X.Y.Z-beta.N` and `X.Y.Z-rc.N` forms.
 
 No physical-phone or Telegram end-to-end test has been performed by this change.
 Before promoting it beyond an experimental APK, test Android 13 notification
