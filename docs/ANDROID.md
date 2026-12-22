@@ -64,21 +64,25 @@ manifests. `npm run tauri -- android build --apk --target aarch64 --ci`
 bundles the frontend inside a signed release APK; no development web server is
 required. CI verifies the signing certificate, that the APK is not debuggable, and
 the presence of each architecture's Rust library.
-The x86_64 build is installed on an Android 15 emulator. The bounded smoke checks
+The x86_64 build is installed on two emulators: Android 15 with WebView 124 and
+Android 17 with a recent one. The bounded smoke checks
 Activity launch, process survival, and crash/ANR logs. When UIAutomator exposes
 the WebView buttons, it also checks Start, five seconds in the background, removal
 from Recents, Stop, restart, and explicit force-stop/relaunch. It verifies the
 foreground service and
 performs a real SOCKS5 greeting through ADB port forwarding to the Rust listener.
+With three-button navigation it requires the home, diagnostics and settings screens to
+fit between the system bars, and the port field to stay above the open keyboard.
 It then saves a non-default port in the settings form, installs a second APK one
 version later over the running app, and requires the same proxy secret, the same
 settings and a listener on the saved port. Both APKs come from the same sources;
 only their versions differ.
 If buttons are inaccessible after a bounded wait, CI explicitly reports the
-lifecycle and update checks as skipped; a launch-only pass is not evidence of either.
-`android-emulator-smoke-evidence-attempt-N` (one per run attempt) retains the
-exact result, timed steps, UI dumps, service state, logcat and, on failure, a
-screenshot. The emulator is the AOSP image without Play services; foreign
+lifecycle, layout and update checks as skipped; a launch-only pass is not evidence
+of any of them.
+`android-15-emulator-smoke-evidence-attempt-N` and its `android-17` counterpart (one
+per run attempt) retain the exact result, timed steps, UI dumps, screenshots, service
+state and logcat. The emulators are AOSP images without Play services; foreign
 system ANR dialogs are answered with Wait and recorded, while a crash, ANR or
 error dialog of TGLock itself fails the job. A tap the WebView dropped (the
 button is unchanged ten seconds later) is repeated at most twice; the service
@@ -89,6 +93,13 @@ Checked-in `gen/android` contains the native source and Gradle wrapper. Tauri's
 machine-specific generated glue, SDK paths and native build output remain ignored.
 Run the same build command locally after installing Tauri's
 [Android prerequisites](https://v2.tauri.app/start/prerequisites/#android).
+
+### System bars and keyboard
+
+`MainActivity` pads the page's container by the system bars, the display cutout and the
+keyboard, and reports them to the WebView as zero. The page must not add
+`env(safe-area-inset-*)` on its own: WebView fills it with the bars only since version
+136, so the result would depend on the phone.
 
 ### Signing key and versionCode
 
