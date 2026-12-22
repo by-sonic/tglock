@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Bounded installed-APK smoke; no Telegram account or external network needed."""
+"""Bounded installed-APK smoke; no Telegram account or external network needed.
+
+android_smoke.py CURRENT_APK_DIR UPDATE_APK_DIR
+
+The second APK is a later version installed over the first one. Its check needs
+`adb root`, which AOSP emulator images allow, to read the app's private files.
+"""
 import json
 import os
 from pathlib import Path
@@ -14,7 +20,7 @@ PACKAGE = "com.bysonic.tglock"
 COMPONENT = f"{PACKAGE}/.MainActivity"
 EVIDENCE = Path("android-smoke-evidence")
 EVIDENCE.mkdir(exist_ok=True)
-RESULT = {"launch": "not_run", "lifecycle": "not_run", "foreign_dialogs": [], "taps": {}}
+RESULT = {"launch": "not_run", "lifecycle": "not_run", "update": "not_run", "foreign_dialogs": [], "taps": {}}
 STARTED = time.monotonic()
 
 # Budgets measured on the GitHub-hosted emulator, not on a phone. With the
@@ -28,6 +34,9 @@ EFFECT_SECONDS = 45
 # was never clicked.
 RETAP_AFTER_SECONDS = 10
 MAX_TAPS = 3
+DEFAULT_PORT = 1080
+# Not the default, so that losing the settings cannot look like keeping them.
+SAVED_PORT = 1090
 SYSTEM_DIALOG = re.compile(r"(Application Not Responding|Application Error): ([\w.:]+)")
 
 
@@ -194,11 +203,11 @@ def service_running():
     return "isForeground=true" in text
 
 
-def proxy_ready():
+def proxy_ready(port=DEFAULT_PORT):
     # ADB forwards to emulator loopback. A real SOCKS5 greeting proves the
     # Rust listener is serving, beyond just a notification being displayed.
     try:
-        with socket.create_connection(("127.0.0.1", 11080), timeout=3) as peer:
+        with socket.create_connection(("127.0.0.1", 10000 + port), timeout=3) as peer:
             peer.sendall(bytes([5, 1, 0]))
             return peer.recv(2) == bytes([5, 0])
     except (OSError, TimeoutError):
@@ -226,12 +235,98 @@ def launch():
     assert adb("shell", "pidof", PACKAGE), "App process is absent"
 
 
+def install(apk):
+    result = subprocess.run(["adb", "install", "-r", str(apk)], capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, f"{apk.name} was not installed: {result.stdout} {result.stderr}"
+
+
+def installed():
+    text = adb("shell", "dumpsys", "package", PACKAGE)
+    code = re.search(r"versionCode=(\d+)", text)
+    name = re.search(r"versionName=(\S+)", text)
+    first_install = re.search(r"firstInstallTime=(.+)", text)
+    assert code and name and first_install, "dumpsys package has no version"
+    return int(code.group(1)), name.group(1), first_install.group(1).strip()
+
+
+def private_file(name):
+    return adb("shell", "cat", f"/data/data/{PACKAGE}/{name}", check=False)
+
+
+def saved_port():
+    try:
+        return json.loads(private_file("settings.json"))["port"]
+    except (ValueError, KeyError):
+        return None
+
+
+def save_port(port):
+    """Change the port in the settings form; done only when the app wrote it."""
+    deadline = time.monotonic() + 2 * VISIBLE_SECONDS
+    attempt = 0
+    while time.monotonic() < deadline:
+        clear_foreign_dialogs()
+        try:
+            tree = ui_dump(f"settings-{attempt}")
+        except (subprocess.SubprocessError, ET.ParseError):
+            tree = ET.Element("hierarchy")
+        attempt += 1
+        field = node_center(tree, lambda node: node.get("class") == "android.widget.EditText"
+                            and node.get("text", "").isdigit())
+        point = field or label_node(tree, "Настройки")
+        if point is not None:
+            adb("shell", "input", "tap", str(point[0]), str(point[1]))
+            time.sleep(2)
+        if field is not None:
+            adb("shell", "input", "keyevent", "KEYCODE_MOVE_END", *["KEYCODE_DEL"] * 5)
+            adb("shell", "input", "text", str(port))
+            # Enter submits the form; the keyboard may cover its button.
+            adb("shell", "input", "keyevent", "KEYCODE_ENTER")
+            time.sleep(3)
+        if saved_port() == port:
+            step(f"ok: port {port} saved in settings")
+            return
+    raise AssertionError(f"Settings form did not save port {port}")
+
+
+def check_update(apk):
+    """A later version must install over this one and keep what the user has."""
+    RESULT["update"] = "failed: update assertions incomplete"
+    save_port(SAVED_PORT)
+    press("Включить защиту", "before-update")
+    wait_for("Rust listener on the saved port", lambda: proxy_ready(SAVED_PORT))
+    # The secret stays in memory: evidence files are public.
+    before = private_file("secret"), private_file("settings.json")
+    assert re.fullmatch(r"[0-9a-f]{32,}", before[0]), "No stored proxy secret"
+    old_code, old_name, old_first_install = installed()
+    install(apk)
+    new_code, new_name, new_first_install = installed()
+    assert new_code > old_code, f"versionCode did not grow: {old_code} -> {new_code}"
+    assert new_first_install == old_first_install, "Android reinstalled the app instead of updating it"
+    step(f"ok: {old_name} ({old_code}) updated to {new_name} ({new_code})")
+    launch()
+    press("Включить защиту", "after-update")
+    wait_for("updated app serves on the saved port", lambda: proxy_ready(SAVED_PORT))
+    assert private_file("secret") == before[0], "The proxy secret changed: Telegram would need a new link"
+    assert private_file("settings.json") == before[1], "The settings changed"
+    step("ok: secret and settings survived the update")
+    RESULT["update"] = f"passed: {old_name} ({old_code}) -> {new_name} ({new_code}), same secret and settings"
+
+
+def only_apk(directory):
+    apks = sorted(Path(directory).rglob("*.apk"))
+    assert len(apks) == 1, f"Expected one x86_64 APK in {directory}, got {len(apks)}"
+    return apks[0]
+
+
 def main():
-    apks = sorted(Path(sys.argv[1]).rglob("*.apk"))
-    assert len(apks) == 1, f"Expected one x86_64 APK, got {len(apks)}"
-    adb("install", "-r", str(apks[0]), timeout=120)
+    current, update = map(only_apk, sys.argv[1:3])
+    adb("root")
+    adb("wait-for-device", timeout=60)
+    install(current)
     adb("shell", "pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS")
-    adb("forward", "tcp:11080", "tcp:1080")
+    for port in (DEFAULT_PORT, SAVED_PORT):
+        adb("forward", f"tcp:{10000 + port}", f"tcp:{port}")
     settle()
     adb("logcat", "-c")
     step("launch")
@@ -293,6 +388,7 @@ def main():
     launch()
     assert not service_running() and not proxy_ready(), "Proxy silently restarted after force-stop"
     RESULT["lifecycle"] = "passed: Start, background 5s, removal from Recents, Stop, restart, force-stop"
+    check_update(update)
 
 
 try:
