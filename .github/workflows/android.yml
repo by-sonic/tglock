@@ -135,8 +135,18 @@ jobs:
           retention-days: 14
 
   emulator:
-    name: Android 15 emulator smoke and update
+    name: Android ${{ matrix.android }} emulator smoke and update
     needs: apk
+    # Android 15 has WebView 124, which never tells the page about system bars.
+    # Android 17 has a recent one, which does, and which could add them twice.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - android: 15
+            api-level: 35
+          - android: 17
+            api-level: '37.2'
     runs-on: ubuntu-22.04
     timeout-minutes: 25
     steps:
@@ -160,7 +170,7 @@ jobs:
       - name: Launch and exercise the native app
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 35
+          api-level: ${{ matrix.api-level }}
           arch: x86_64
           target: default
           profile: pixel_2
@@ -172,7 +182,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: android-emulator-smoke-evidence-attempt-${{ github.run_attempt }}
+          name: android-${{ matrix.android }}-emulator-smoke-evidence-attempt-${{ github.run_attempt }}
           path: android-smoke-evidence/
           if-no-files-found: warn
           retention-days: 14

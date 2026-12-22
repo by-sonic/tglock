@@ -20,7 +20,7 @@ PACKAGE = "com.bysonic.tglock"
 COMPONENT = f"{PACKAGE}/.MainActivity"
 EVIDENCE = Path("android-smoke-evidence")
 EVIDENCE.mkdir(exist_ok=True)
-RESULT = {"launch": "not_run", "lifecycle": "not_run", "update": "not_run", "foreign_dialogs": [], "taps": {}}
+RESULT = {"launch": "not_run", "lifecycle": "not_run", "layout": "not_run", "update": "not_run", "foreign_dialogs": [], "taps": {}}
 STARTED = time.monotonic()
 
 # Budgets measured on the GitHub-hosted emulator, not on a phone. With the
@@ -136,27 +136,36 @@ def ui_dump(label):
     return ET.fromstring(text)
 
 
-def node_center(tree, matches, above_navigation_bar=False):
+def node_bounds(tree, matches):
     for node in tree.iter("node"):
         if matches(node):
             bounds = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds", ""))
             if bounds:
                 x1, y1, x2, y2 = map(int, bounds.groups())
                 if x2 > x1 and y2 > y1:
-                    # The WebView of this image reports no bottom inset, so the
-                    # system bar covers the lower half of the page's own menu
-                    # and a tap at its center goes to the Home button.
-                    return (x1 + x2) // 2, y1 + (y2 - y1) // (5 if above_navigation_bar else 2)
+                    return x1, y1, x2, y2
     return None
 
 
-def label_node(tree, label, above_navigation_bar=False):
+def center(bounds):
+    return bounds and ((bounds[0] + bounds[2]) // 2, (bounds[1] + bounds[3]) // 2)
+
+
+def node_center(tree, matches):
+    return center(node_bounds(tree, matches))
+
+
+def labelled(label):
     # Android aggregates the decorative arrow into the button's accessible
     # text (observed in the API35 CI dump). Accept only that exact suffix.
-    return node_center(tree, lambda node: any(
+    return lambda node: any(
         name in (label, f"{label} →")
         for name in (node.get("text", "").strip(), node.get("content-desc", "").strip())
-    ), above_navigation_bar)
+    )
+
+
+def label_node(tree, label):
+    return node_center(tree, labelled(label))
 
 
 def find_label(label, stage):
@@ -269,9 +278,96 @@ def tap(point):
         time.sleep(1)
 
 
+def is_port_field(node, value=r"\d*"):
+    return (node.get("class") == "android.widget.EditText"
+            and re.match(rf"{value}(, )?Локальный порт", node.get("text", "")) is not None)
+
+
 def port_field(tree, value=r"\d*"):
-    return node_center(tree, lambda node: node.get("class") == "android.widget.EditText"
-                       and re.match(rf"{value}(, )?Локальный порт", node.get("text", "")))
+    return node_center(tree, lambda node: is_port_field(node, value))
+
+
+def system_frame(kind):
+    """Bounds of a visible system bar or keyboard, as the window manager placed it."""
+    match = re.search(rf"InsetsSource \S+ type={kind} frame=\[(\d+),(\d+)\]\[(\d+),(\d+)\] visible=true",
+                      adb("shell", "dumpsys", "window", "displays"))
+    return tuple(map(int, match.groups())) if match else None
+
+
+def screenshot(name):
+    (EVIDENCE / f"{name}.png").write_bytes(subprocess.run(
+        ["adb", "exec-out", "screencap", "-p"], capture_output=True, timeout=30).stdout)
+
+
+def wait_for_tree(description, stage, predicate):
+    """Dump the screen until the predicate accepts it, and return that dump."""
+    found = []
+
+    def accepted():
+        try:
+            tree = ui_dump(stage)
+        except (subprocess.SubprocessError, ET.ParseError):
+            return False
+        if predicate(tree):
+            found.append(tree)
+        return bool(found)
+
+    wait_for(description, accepted)
+    return found[0]
+
+
+def check_page_clear_of_bars(tree, screen):
+    """The page must fill the space between the bars and not reach under them."""
+    page = node_bounds(tree, lambda node: node.get("class") == "android.webkit.WebView")
+    status, navigation = system_frame("statusBars"), system_frame("navigationBars")
+    assert page and status and navigation, f"{screen}: page {page}, status bar {status}, navigation bar {navigation}"
+    assert (page[1], page[3]) == (status[3], navigation[1]), (
+        f"{screen}: page {page} does not fit between status bar {status} and navigation bar {navigation}")
+    return page
+
+
+def check_layout():
+    """The system bars and the keyboard must not cover anything the user presses."""
+    RESULT["layout"] = "failed: layout assertions incomplete"
+    assert adb("shell", "settings", "get", "secure", "navigation_mode") == "0", "No three-button navigation"
+    density = int(re.findall(r"density: (\d+)", adb("shell", "wm", "density"))[-1]) / 160
+    tree = wait_for_tree("home screen", "layout-home", lambda tree: label_node(tree, "Настройки"))
+    screenshot("layout-home")
+    page = check_page_clear_of_bars(tree, "home")
+    for label in ("Настройки", "Диагностика"):
+        button = node_bounds(tree, labelled(label))
+        assert button, f"{label} is not on the home screen"
+        # The page leaves 24 px under its menu. More means that the page and the
+        # Activity both added the height of the bar, less that it is cut off.
+        gap = (page[3] - button[3]) / density
+        assert button[3] - button[1] >= 36 * density and 20 <= gap <= 34, (
+            f"{label} {button} is {gap:.0f}dp above the navigation bar {page[3]}")
+        step(f"ok: {label} {button} is above the navigation bar at {page[3]}")
+    for label, landmark in (("Диагностика", "Состояние маршрута в реальном времени"),
+                            ("Настройки", "Подключение и локальная сеть")):
+        tap(label_node(ui_dump("layout-menu"), label))
+        tree = wait_for_tree(f"{label} opened", f"layout-{label}", lambda tree: label_node(tree, landmark))
+        screenshot(f"layout-{label}")
+        page = check_page_clear_of_bars(tree, label)
+        back = node_bounds(tree, labelled("Назад"))
+        assert back and back[1] >= page[1] + 20 * density, f"{label}: Back {back} is under the status bar {page[1]}"
+        if label == "Диагностика":
+            tap(center(back))
+            wait_for_tree("back on the home screen", "layout-menu", lambda tree: label_node(tree, "Настройки"))
+    # The settings screen is open: the keyboard must leave the port in sight.
+    tap(port_field(tree))
+    wait_for("keyboard shown", lambda: system_frame("ime"))
+    keyboard = system_frame("ime")
+    wait_for_tree("port field above the keyboard", "layout-keyboard", lambda tree: (
+        field := node_bounds(tree, is_port_field)) and field[3] <= keyboard[1])
+    screenshot("layout-keyboard")
+    adb("shell", "input", "keyevent", "KEYCODE_BACK")
+    wait_for("keyboard hidden", lambda: not system_frame("ime"))
+    tree = wait_for_tree("page restored after the keyboard", "layout-after-keyboard", port_field)
+    check_page_clear_of_bars(tree, "after the keyboard")
+    tap(label_node(tree, "Назад"))
+    wait_for_tree("home after the settings", "layout-menu", lambda tree: label_node(tree, "Настройки"))
+    RESULT["layout"] = "passed: menu, diagnostics, settings and port field are clear of the bars and keyboard"
 
 
 def save_port(port):
@@ -288,7 +384,7 @@ def save_port(port):
         # Android reports the field as "1080, Локальный порт SOCKS5 и MTProto".
         field = port_field(tree)
         if field is None:
-            tap(label_node(tree, "Настройки", above_navigation_bar=True))
+            tap(label_node(tree, "Настройки"))
         elif port_field(tree, str(port)) is None:
             tap(field)
             adb("shell", "input", "keyevent", "KEYCODE_MOVE_END", *["KEYCODE_DEL"] * 5)
@@ -341,6 +437,9 @@ def main():
     adb("root")
     adb("wait-for-device", timeout=60)
     assert adb("shell", "id", "-u") == "0", "The update check needs adb root"
+    # The tall bar with three buttons, which is what covered the page's menu.
+    adb("shell", "cmd", "overlay", "enable-exclusive", "--category",
+        "com.android.internal.systemui.navbar.threebutton")
     install(current)
     adb("shell", "pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS")
     for port in (DEFAULT_PORT, SAVED_PORT):
@@ -406,6 +505,7 @@ def main():
     launch()
     assert not service_running() and not proxy_ready(), "Proxy silently restarted after force-stop"
     RESULT["lifecycle"] = "passed: Start, background 5s, removal from Recents, Stop, restart, force-stop"
+    check_layout()
     check_update(update)
 
 
@@ -420,8 +520,7 @@ except Exception as error:
         except subprocess.SubprocessError:
             pass
     try:
-        (EVIDENCE / "failure.png").write_bytes(subprocess.run(
-            ["adb", "exec-out", "screencap", "-p"], capture_output=True, timeout=30).stdout)
+        screenshot("failure")
     except subprocess.SubprocessError:
         pass
     raise
