@@ -1,0 +1,36 @@
+name: Live transport check before beta.24
+on:
+  push:
+    branches: [qa/tglock-beta-24-live]
+permissions:
+  contents: read
+jobs:
+  live:
+    name: beta.23 and the beta.24 candidate against Telegram
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the candidate and download the published CLI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cargo build --locked --release --no-default-features --features cli --bin tglock-cli
+          cp target/release/tglock-cli new
+          cli=tglock-cli-x86_64-unknown-linux-gnu
+          gh release download v2.0.0-beta.23 -p "$cli" -O old
+          digest=$(gh release view v2.0.0-beta.23 --json assets --jq ".assets[]|select(.name==\"$cli\")|.digest")
+          echo "${digest#sha256:}  old" | sha256sum --check
+          chmod +x old new
+          ./old --version; ./new --version
+      - name: Published beta.23, for comparison
+        run: bash qa/live.sh old 18323
+        continue-on-error: true
+      - name: Candidate beta.24
+        run: bash qa/live.sh new 18324 strict
