@@ -469,8 +469,13 @@ def only_apk(directory):
 
 def main():
     current, update = map(only_apk, sys.argv[1:3])
-    adb("root")
-    adb("wait-for-device", timeout=60)
+    # adbd restarts itself here, and the command sometimes loses its connection.
+    for _ in range(5):
+        adb("root", check=False)
+        adb("wait-for-device", timeout=60)
+        if adb("shell", "id", "-u", check=False) == "0":
+            break
+        time.sleep(2)
     assert adb("shell", "id", "-u") == "0", "The update check needs adb root"
     # The tall bar with three buttons, which is what covered the page's menu.
     adb("shell", "cmd", "overlay", "enable-exclusive", "--category",
