@@ -29,8 +29,9 @@ with the new link. A future production release needs a stable signing key.
 The native foreground service starts only for an explicitly started proxy and
 stops when its Rust accept loop finishes, including a normal Stop action. It is
 not stopped by rotation or by Activity destruction, such as swiping TGLock out of
-Recents: Tauri would end the process with its last window, so while protection is
-on the app cancels that exit and creates the window again on the next launch (#80).
+Recents: Tauri would end the process with its last window, so while the service
+runs `MainActivity` reports a configuration change. Tauri then keeps the window and
+attaches it to the next Activity (#80).
 Android 14+ declares the `specialUse` service type, its dedicated permission, and a subtype describing the
 user-controlled local proxy. Notification permission denial does not prevent the
 foreground service from running; Android still exposes it in its task manager.

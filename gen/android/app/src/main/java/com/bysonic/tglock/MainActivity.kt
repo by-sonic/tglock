@@ -17,10 +17,22 @@ class MainActivity : TauriActivity() {
       }
 
   override fun onCreate(savedInstanceState: Bundle?) {
+    // wry restores the WebView of the Activity that had the same id. By default
+    // every new Activity gets its own, and would stay blank.
+    intent.putExtra(ACTIVITY_ID_KEY, ACTIVITY_ID)
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
     askForNotificationPermission()
   }
+
+  /**
+   * Swiping TGLock out of Recents, or Android reclaiming memory, destroys the Activity while
+   * [TunnelService] keeps the process. Tauri takes that for the last window closing and exits, and
+   * the proxy dies with it (by-sonic/tglock#80). For a configuration change it keeps the window and
+   * attaches it to the next Activity, which is exactly what a running tunnel needs.
+   */
+  override fun isChangingConfigurations(): Boolean =
+      super.isChangingConfigurations() || TunnelService.isRunning
 
   private fun askForNotificationPermission() {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
@@ -30,5 +42,11 @@ class MainActivity : TauriActivity() {
     if (!granted) {
       requestNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
+  }
+
+  private companion object {
+    /** The key WryActivity reads the id from; it is private there. */
+    const val ACTIVITY_ID_KEY = "__wryActivityId"
+    const val ACTIVITY_ID = 1
   }
 }

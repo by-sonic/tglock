@@ -24,7 +24,13 @@ class TunnelService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        isRunning = true
         createChannel()
+    }
+
+    override fun onDestroy() {
+        isRunning = false
+        super.onDestroy()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -85,6 +91,11 @@ class TunnelService : Service() {
     companion object {
         private const val CHANNEL_ID = "tglock-tunnel"
         private const val NOTIFICATION_ID = 1
+
+        /** The process must outlive its Activity while this is true. */
+        @Volatile
+        var isRunning = false
+            private set
 
         fun start(context: Context) {
             val intent = Intent(context, TunnelService::class.java)

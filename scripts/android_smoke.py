@@ -273,12 +273,15 @@ def main():
     assert service_running() and proxy_ready(), "Proxy stopped after backgrounding"
     step("ok: still serving after 5s in background")
     process = adb("shell", "pidof", PACKAGE)
-    remove_task()
-    time.sleep(5)
-    assert service_running() and proxy_ready(), "Proxy died together with its Activity"
-    step("ok: still serving after removal from Recents")
-    launch()
-    assert adb("shell", "pidof", PACKAGE) == process, "The process was restarted"
+    # Twice: the second Activity must be replaceable just like the first one.
+    for attempt in (1, 2):
+        remove_task()
+        time.sleep(5)
+        assert service_running() and proxy_ready(), "Proxy died together with its Activity"
+        step(f"ok: still serving after removal from Recents ({attempt})")
+        launch()
+        assert adb("shell", "pidof", PACKAGE) == process, "The process was restarted"
+        wait_for(f"window restored ({attempt})", lambda: find_label("Выключить", f"restored-{attempt}"))
     press("Выключить", "before-stop")
     wait_for("foreground service after Stop", lambda: not service_running())
     wait_for("Rust listener after Stop", lambda: not proxy_ready())
