@@ -35,7 +35,9 @@ impl Default for Settings {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LogLine {
-    timestamp: String,
+    /// Миллисекунды Unix. Печатает время окно: оно знает часовой пояс. Раньше
+    /// здесь была строка в UTC, и в Москве журнал отставал на три часа.
+    at: u64,
     message: String,
     error: bool,
 }
@@ -87,7 +89,7 @@ struct AppState {
     /// сейчас выбран в настройках.
     active_listen: Mutex<Option<ListenConfig>>,
     started_at: Mutex<Option<Instant>>,
-    logs: Arc<Mutex<Vec<LogLine>>>,
+    logs: Mutex<Vec<LogLine>>,
     settings_path: PathBuf,
     task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -104,17 +106,25 @@ impl AppState {
             active_port: Mutex::new(proxy::DEFAULT_PORT),
             active_listen: Mutex::new(None),
             started_at: Mutex::new(None),
-            logs: Arc::new(Mutex::new(Vec::new())),
+            logs: Mutex::new(Vec::new()),
             settings_path,
             task: tokio::sync::Mutex::new(None),
         }
     }
 
     fn log(&self, message: impl Into<String>, error: bool) {
+        self.log_at(SystemTime::now(), message.into(), error);
+    }
+
+    fn log_at(&self, at: SystemTime, message: String, error: bool) {
+        let at = at
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
         let mut logs = self.logs.lock().unwrap();
         logs.push(LogLine {
-            timestamp: current_time(),
-            message: message.into(),
+            at: u64::try_from(at).unwrap_or(u64::MAX),
+            message,
             error,
         });
         if logs.len() > 100 {
@@ -122,11 +132,18 @@ impl AppState {
         }
     }
 
+    /// Прокси больше не слушает: выключен или упал сам. Без этого после падения
+    /// в окне оставались адрес для других устройств и бегущее время работы.
+    fn proxy_ended(&self) {
+        *self.active_listen.lock().unwrap() = None;
+        *self.started_at.lock().unwrap() = None;
+    }
+
     fn snapshot(&self) -> StatusSnapshot {
         // События прокси доходят до журнала только здесь: у ядра нет своего
         // способа что-то показать, а интерфейс и так опрашивает состояние.
-        for event in self.stats.drain_events() {
-            self.log(event, false);
+        for (at, event) in self.stats.drain_timed_events() {
+            self.log_at(at, event, false);
         }
         let data_center = self.stats.last_dc();
         let route = transport::route_label(self.stats.last_route());
@@ -176,17 +193,34 @@ fn share_address(listen: Option<ListenConfig>) -> Option<String> {
         .map(|listen| format!("{}:{}", listen.advertised_host(), listen.addr.port()))
 }
 
-fn current_time() -> String {
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    format!(
-        "{:02}:{:02}:{:02}",
-        (seconds / 3600) % 24,
-        (seconds / 60) % 60,
-        seconds % 60
-    )
+/// Отказать до сохранения, если из настроек не выйдет рабочего маршрута.
+///
+/// Домен с `https://` сохранялся без замечаний, а маршрут из него не получался:
+/// об этом говорила только строка в журнале после включения.
+fn check_settings(settings: &Settings) -> Result<(), String> {
+    if settings.port == 0 {
+        return Err("Порт должен быть от 1 до 65535".into());
+    }
+    for (field, value, example) in [
+        (
+            "Cloudflare Worker",
+            &settings.worker_domain,
+            "example.workers.dev",
+        ),
+        (
+            "Свой домен на Cloudflare",
+            &settings.cf_proxy_domain,
+            "example.com",
+        ),
+    ] {
+        let domains = transport::split_domains(&transport::domain_list(value));
+        if let Some(rejected) = domains.rejected.first() {
+            return Err(format!(
+                "{field}: «{rejected}» не подходит. Нужно только имя, без https:// и косой черты: {example}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -204,9 +238,7 @@ fn save_settings(settings: Settings, state: State<'_, AppState>) -> Result<Setti
     if state.stats.running.load(Ordering::SeqCst) {
         return Err("Сначала выключите защиту".into());
     }
-    if settings.port == 0 {
-        return Err("Порт должен быть от 1 до 65535".into());
-    }
+    check_settings(&settings)?;
     state.persist_settings(&settings)?;
     *state.settings.lock().unwrap() = settings.clone();
     state.log("Настройки сохранены", false);
@@ -243,15 +275,16 @@ async fn start_proxy(
     *state.active_listen.lock().unwrap() = Some(listen);
     *state.started_at.lock().unwrap() = Some(Instant::now());
     let stats = state.stats.clone();
-    let logs = state.logs.clone();
     let worker_app = app.clone();
     let worker = tokio::spawn(async move {
+        let state = worker_app.state::<AppState>();
         if let Err(error) = proxy::serve(stats.clone(), listener, listen.allow_direct).await {
-            push_log(&logs, format!("Ошибка подключения: {error}"), true);
+            state.log(format!("Ошибка подключения: {error}"), true);
         }
         stats.running.store(false, Ordering::SeqCst);
+        state.proxy_ended();
         if let Err(error) = set_foreground_service(&worker_app, false) {
-            push_log(&logs, error, true);
+            state.log(error, true);
         }
     });
     while !state.stats.running.load(Ordering::SeqCst) && !worker.is_finished() {
@@ -259,8 +292,6 @@ async fn start_proxy(
     }
     *task = Some(worker);
     if !state.stats.running.load(Ordering::SeqCst) {
-        *state.active_listen.lock().unwrap() = None;
-        *state.started_at.lock().unwrap() = None;
         return Err("Не удалось запустить прокси; подробности в диагностике".into());
     }
     state.log(format!("Прокси запущен на {}", listen.addr), false);
@@ -278,8 +309,6 @@ async fn stop_proxy(state: State<'_, AppState>) -> Result<StatusSnapshot, String
     if let Some(worker) = task.take() {
         let _ = worker.await;
     }
-    *state.active_listen.lock().unwrap() = None;
-    *state.started_at.lock().unwrap() = None;
     state.log("Защита выключена", false);
     Ok(state.snapshot())
 }
@@ -332,14 +361,6 @@ fn set_foreground_service(app: &tauri::AppHandle, enabled: bool) -> Result<(), S
 #[cfg(not(target_os = "android"))]
 fn set_foreground_service(_app: &tauri::AppHandle, _enabled: bool) -> Result<(), String> {
     Ok(())
-}
-
-fn push_log(logs: &Arc<Mutex<Vec<LogLine>>>, message: String, error: bool) {
-    logs.lock().unwrap().push(LogLine {
-        timestamp: current_time(),
-        message,
-        error,
-    });
 }
 
 /// Environment variables that make the WebView render without a GPU.
@@ -396,6 +417,7 @@ fn prefer_software_rendering() {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     prefer_software_rendering();
+    crate::config::raise_descriptor_limit();
 
     let builder = tauri::Builder::default().plugin(tauri_plugin_opener::init());
     #[cfg(target_os = "android")]
@@ -563,6 +585,36 @@ mod tests {
         assert_eq!(old.port, 1443);
         assert_eq!(old.worker_domain, "a.workers.dev");
         assert_eq!(old.cf_proxy_domain, "");
+    }
+
+    #[test]
+    fn a_domain_that_cannot_become_a_route_is_refused_before_saving() {
+        let with_worker = |worker: &str| Settings {
+            worker_domain: worker.to_owned(),
+            ..Settings::default()
+        };
+        for good in ["", "a.workers.dev", "a.workers.dev, b.workers.dev"] {
+            assert_eq!(check_settings(&with_worker(good)), Ok(()), "{good}");
+        }
+        let error = check_settings(&with_worker("https://a.workers.dev/")).unwrap_err();
+        assert!(error.contains("https://a.workers.dev/"), "{error}");
+
+        let own_domain = Settings {
+            cf_proxy_domain: "example.com/path".to_owned(),
+            ..Settings::default()
+        };
+        assert!(check_settings(&own_domain).is_err());
+    }
+
+    #[test]
+    fn an_event_keeps_its_own_time_when_the_window_asks_later() {
+        let state = AppState::new(PathBuf::from("/nonexistent"), proxy::Stats::new());
+        state.stats.note("Сбой туннеля DC2");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        state.log("Окно открыто", false);
+        let logs = state.snapshot().logs;
+        let at = |message: &str| logs.iter().find(|line| line.message == message).unwrap().at;
+        assert!(at("Сбой туннеля DC2") + 25 <= at("Окно открыто"));
     }
 
     #[test]

@@ -65,6 +65,32 @@ impl ListenConfig {
     }
 }
 
+/// Allow the process enough descriptors for a blocked network.
+///
+/// macOS starts applications with a soft limit of 256. A client takes one
+/// descriptor and up to nine more while its routes are being dialed, so a few
+/// dozen reconnecting clients were enough to run out. The hard limit stays as is.
+#[cfg(unix)]
+pub fn raise_descriptor_limit() {
+    const WANTED: libc::rlim_t = 8192;
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: both calls only read or fill the `rlimit` passed to them.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < WANTED {
+            limit.rlim_cur = WANTED.min(limit.rlim_max);
+            // A refusal leaves the old limit, which is still enough to start.
+            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+        }
+    }
+}
+
+/// Windows has no per-process socket limit to raise.
+#[cfg(not(unix))]
+pub fn raise_descriptor_limit() {}
+
 /// Local address of the interface that reaches the default route.
 ///
 /// No packet is sent: connecting a UDP socket only makes the OS pick a route.

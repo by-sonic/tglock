@@ -252,6 +252,7 @@ impl Args {
 
 fn main() -> ExitCode {
     let args = Args::parse();
+    tglock_lib::config::raise_descriptor_limit();
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -393,7 +394,7 @@ async fn watch_status(stats: Arc<proxy::Stats>) {
             current;
         let line = format!(
             "соединений {active} · туннелей {tunnels} · {} · {} · сбоев {failures} · \
-             падений маршрутов {route_failures} · отклонено {blocked} · не опознано {unknown} ·              промолчали {silent}",
+             падений маршрутов {route_failures} · отклонено {blocked} · не опознано {unknown} · промолчали {silent}",
             if dc > 0 {
                 format!("DC{dc}")
             } else {

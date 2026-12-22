@@ -28,8 +28,11 @@ with the new link. A future production release needs a stable signing key.
 
 The native foreground service starts only for an explicitly started proxy and
 stops when its Rust accept loop finishes, including a normal Stop action. It is
-not stopped by Activity destruction or rotation. Android 14+ declares the
-`specialUse` service type, its dedicated permission, and a subtype describing the
+not stopped by rotation or by Activity destruction, such as swiping TGLock out of
+Recents: Tauri would end the process with its last window, so while the service
+runs `MainActivity` reports a configuration change. Tauri then keeps the window and
+attaches it to the next Activity (#80).
+Android 14+ declares the `specialUse` service type, its dedicated permission, and a subtype describing the
 user-controlled local proxy. Notification permission denial does not prevent the
 foreground service from running; Android still exposes it in its task manager.
 
@@ -52,8 +55,9 @@ bundles the frontend inside a signed APK; no development web server is required.
 CI verifies the signature and the presence of each architecture's Rust library.
 The x86_64 build is installed on an Android 15 emulator. The bounded smoke checks
 Activity launch, process survival, and crash/ANR logs. When UIAutomator exposes
-the WebView buttons, it also checks Start, five seconds in the background, Stop,
-restart, and explicit force-stop/relaunch. It verifies the foreground service and
+the WebView buttons, it also checks Start, five seconds in the background, removal
+from Recents, Stop, restart, and explicit force-stop/relaunch. It verifies the
+foreground service and
 performs a real SOCKS5 greeting through ADB port forwarding to the Rust listener.
 If buttons are inaccessible after a bounded wait, CI explicitly reports the
 lifecycle checks as skipped; a launch-only pass is not lifecycle evidence.

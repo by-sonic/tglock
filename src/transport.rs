@@ -173,6 +173,8 @@ pub struct WorkerDomains {
 #[derive(Clone, Debug)]
 pub struct ConnectedRoute {
     pub route: Route,
+    /// Когда начали набирать. См. `TransportEngine::record_failure`.
+    dialed_at: Instant,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -184,6 +186,7 @@ struct DcKey {
 #[derive(Clone, Copy, Debug)]
 struct RouteHealth {
     failures: u32,
+    failed_at: Instant,
     retry_at: Instant,
 }
 
@@ -214,6 +217,11 @@ pub struct TransportEngine {
 impl TransportEngine {
     /// Point every data centre at a local plaintext WebSocket server so the
     /// whole tunnel can be exercised without reaching Telegram.
+    /// A separate attempt that failed: dialed after the previous failure.
+    fn fail(&self, route: &Route) {
+        self.record_failure(route, Instant::now() + Duration::from_millis(1));
+    }
+
     pub(crate) fn force_local_route(&self, port: u16) {
         self.force_local_route_with(port, RouteKind::TelegramIp, "/apiws".to_owned());
     }
@@ -304,13 +312,14 @@ impl TransportEngine {
         // раньше всех, пробуем всё равно. Остальные ждут своей паузы.
         if errors.is_empty() {
             if let Some(route) = self.soonest_paused_route(key) {
+                let dialed_at = Instant::now();
                 match connect(route.clone()).await {
                     Ok(connection) => {
                         self.record_success(key, &route);
-                        return Ok((connection, ConnectedRoute { route }));
+                        return Ok((connection, ConnectedRoute { route, dialed_at }));
                     }
                     Err(error) => {
-                        self.record_failure(&route);
+                        self.record_failure(&route, dialed_at);
                         errors.push(format!("{} — {error}", describe_endpoint(&route)));
                     }
                 }
@@ -356,20 +365,21 @@ impl TransportEngine {
                 if !self.route_available(&route) {
                     continue;
                 }
+                let dialed_at = Instant::now();
                 let connection = connect(route.clone());
-                pending.push(async move { (route, connection.await) });
+                pending.push(async move { (route, dialed_at, connection.await) });
                 next_start = Instant::now() + FALLBACK_DELAY;
                 continue;
             }
             tokio::select! {
-                Some((route, result)) = pending.next(), if !pending.is_empty() => {
+                Some((route, dialed_at, result)) = pending.next(), if !pending.is_empty() => {
                     match result {
                         Ok(connection) => {
                             self.record_success(key, &route);
-                            return Some((connection, ConnectedRoute { route }));
+                            return Some((connection, ConnectedRoute { route, dialed_at }));
                         }
                         Err(error) => {
-                            self.record_failure(&route);
+                            self.record_failure(&route, dialed_at);
                             errors.push(format!("{} — {error}", describe_endpoint(&route)));
                         }
                     }
@@ -497,13 +507,28 @@ impl TransportEngine {
     /// Call this for upstream failures after the handshake, never merely for
     /// a client disconnect or a canceled losing connection attempt.
     pub fn report_route_failure(&self, connected: &ConnectedRoute) {
-        self.record_failure(&connected.route);
+        self.record_failure(&connected.route, connected.dialed_at);
     }
 
-    fn record_failure(&self, route: &Route) {
+    /// Поставить маршрут на паузу; каждый следующий отказ удваивает её.
+    ///
+    /// Следующим считается только отказ попытки, начатой после прошлого отказа.
+    /// Telegram держит десяток соединений, и сбой сети обрывает их все разом:
+    /// раньше каждое удваивало паузу, и секундный сбой отправлял рабочий маршрут
+    /// отдыхать на полчаса («повтор через 1791 с» сразу после запуска в
+    /// by-sonic/tglock#32).
+    fn record_failure(&self, route: &Route, dialed_at: Instant) {
         self.route_failures.fetch_add(1, Ordering::Relaxed);
         let mut health = self.health.lock().unwrap();
+        if health
+            .routes
+            .get(route)
+            .is_some_and(|known| dialed_at <= known.failed_at)
+        {
+            return;
+        }
         health.preferred.retain(|_, preferred| preferred != route);
+        let now = Instant::now();
         let failures = health
             .routes
             .get(route)
@@ -516,7 +541,8 @@ impl TransportEngine {
             route.clone(),
             RouteHealth {
                 failures,
-                retry_at: Instant::now() + delay,
+                failed_at: now,
+                retry_at: now + delay,
             },
         );
     }
@@ -908,8 +934,17 @@ fn allowed_tcp_route(route: &Route) -> bool {
         && !route.secure
 }
 
+/// Домены из строки настроек: через запятую, точку с запятой или пробел.
+pub fn domain_list(value: &str) -> Vec<String> {
+    value
+        .split([',', ';', ' '])
+        .filter(|domain| !domain.trim().is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Нормализовать список доменов, отделив непохожие на имя хоста.
-fn split_domains(domains: &[String]) -> WorkerDomains {
+pub fn split_domains(domains: &[String]) -> WorkerDomains {
     let mut accepted = Vec::new();
     let mut rejected = Vec::new();
     for domain in domains {
@@ -1072,7 +1107,7 @@ mod tests {
             media: false,
         };
         let failed = routes_for_dc(2, false)[0].clone();
-        engine.record_failure(&failed);
+        engine.fail(&failed);
         assert!(!engine.ordered_candidates(key).contains(&failed));
     }
 
@@ -1272,7 +1307,7 @@ mod tests {
         for (index, expected) in expected_seconds.iter().enumerate() {
             let attempt = u32::try_from(index).unwrap() + 1;
             let before = Instant::now();
-            engine.record_failure(&route);
+            engine.fail(&route);
 
             let health = engine.health.lock().unwrap();
             let entry = health.routes.get(&route).unwrap();
@@ -1299,8 +1334,8 @@ mod tests {
         };
         let route = routes_for_dc(2, false)[0].clone();
 
-        engine.record_failure(&route);
-        engine.record_failure(&route);
+        engine.fail(&route);
+        engine.fail(&route);
         assert!(!engine.ordered_candidates(key).contains(&route));
 
         engine.record_success(key, &route);
@@ -1319,10 +1354,10 @@ mod tests {
 
         // Fail the first route once and the rest twice, so the first one is the
         // one that becomes available again soonest.
-        engine.record_failure(&routes[0]);
+        engine.fail(&routes[0]);
         for route in &routes[1..] {
-            engine.record_failure(route);
-            engine.record_failure(route);
+            engine.fail(route);
+            engine.fail(route);
         }
 
         assert!(engine.ordered_candidates(key).is_empty());
@@ -1419,11 +1454,11 @@ mod tests {
         let routes = routes_for_dc(2, false);
         assert_eq!(engine.route_failures(), 0);
 
-        engine.record_failure(&routes[0]);
+        engine.fail(&routes[0]);
         assert_eq!(engine.route_failures(), 1);
 
-        engine.record_failure(&routes[0]);
-        engine.record_failure(&routes[1]);
+        engine.fail(&routes[0]);
+        engine.fail(&routes[1]);
         assert_eq!(
             engine.route_failures(),
             3,
@@ -1613,6 +1648,56 @@ mod tests {
         assert_eq!(engine.ordered_candidates(key).len(), 7);
     }
 
+    /// by-sonic/tglock#32: seconds after the start CDN203 was "paused, retry in
+    /// 1791 s". Every client that was dialing the route when the network failed
+    /// doubled the pause again, so one outage cost the half-hour ceiling.
+    #[tokio::test(start_paused = true)]
+    async fn one_outage_seen_by_many_clients_is_one_failure() {
+        let engine = TransportEngine::new();
+        *engine.forced_routes.lock().unwrap() = local_routes(1);
+        let key = DcKey {
+            dc: 2,
+            media: false,
+        };
+        let pause = || {
+            let health = engine.health.lock().unwrap();
+            health.routes[&local_routes(1)[0]].retry_at - Instant::now()
+        };
+
+        // Ten clients dial together, and the network is down for all of them.
+        let dials = (0..10).map(|_| {
+            engine.race_connections(key, |_| async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Err::<(), _>("down".to_owned())
+            })
+        });
+        futures_util::future::join_all(dials).await;
+        assert_eq!(
+            engine.route_failures(),
+            10,
+            "every failure is still counted"
+        );
+        assert_eq!(pause(), FAILURE_BACKOFF_INITIAL);
+
+        // Ten tunnels are up, and the network drops them all at once.
+        tokio::time::advance(FAILURE_BACKOFF_INITIAL).await;
+        let dials = (0..10)
+            .map(|_| engine.race_connections(key, |_| std::future::ready(Ok::<_, String>(()))));
+        let tunnels = futures_util::future::join_all(dials).await;
+        tokio::time::advance(Duration::from_secs(60)).await;
+        for tunnel in tunnels {
+            engine.report_route_failure(&tunnel.unwrap().1);
+        }
+        assert_eq!(pause(), FAILURE_BACKOFF_INITIAL);
+
+        // A new attempt that fails after the pause is a new failure.
+        tokio::time::advance(FAILURE_BACKOFF_INITIAL).await;
+        let _ = engine
+            .race_connections(key, |_| std::future::ready(Err::<(), _>("down".to_owned())))
+            .await;
+        assert_eq!(pause(), FAILURE_BACKOFF_INITIAL * 2);
+    }
+
     /// by-sonic/tglock#76: the provider dropped about a third of the TCP
     /// connections to the only reachable frontend. One dropped connection put
     /// that route in cooldown, and from then on every client failed at once
@@ -1627,9 +1712,9 @@ mod tests {
             dc: 2,
             media: false,
         };
-        engine.record_failure(&local_routes(2)[1]);
-        engine.record_failure(&local_routes(2)[1]);
-        engine.record_failure(&local_routes(2)[0]);
+        engine.fail(&local_routes(2)[1]);
+        engine.fail(&local_routes(2)[1]);
+        engine.fail(&local_routes(2)[0]);
         assert!(engine.ordered_candidates(key).is_empty());
 
         let (_, winner) = engine
@@ -1733,6 +1818,7 @@ mod tests {
         engine.record_success(key, &route);
         engine.report_route_failure(&ConnectedRoute {
             route: route.clone(),
+            dialed_at: Instant::now(),
         });
         assert!(!engine.ordered_candidates(key).contains(&route));
         assert!(!engine.health.lock().unwrap().preferred.contains_key(&key));
