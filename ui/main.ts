@@ -25,7 +25,8 @@ type Status = {
 };
 
 type LogLine = {
-  timestamp: string;
+  /// Миллисекунды Unix.
+  at: number;
   message: string;
   error: boolean;
 };
@@ -84,6 +85,14 @@ function formatUptime(seconds: number): string {
   return [hours, minutes, rest].map((value) => value.toString().padStart(2, "0")).join(":");
 }
 
+/// Время события по часам пользователя.
+function formatTime(at: number): string {
+  const time = new Date(at);
+  return [time.getHours(), time.getMinutes(), time.getSeconds()]
+    .map((value) => value.toString().padStart(2, "0"))
+    .join(":");
+}
+
 function connectionState(): { title: string; subtitle: string; className: string } {
   if (!status.running) {
     return {
@@ -92,7 +101,9 @@ function connectionState(): { title: string; subtitle: string; className: string
       className: "offline",
     };
   }
-  if (status.failures > 0 && status.tunnels === 0) {
+  // Счётчик сбоев копится с запуска. Маршрут ищется, только пока есть клиент:
+  // иначе после одного давнего сбоя окно «искало» бы его и при закрытом Telegram.
+  if (status.failures > 0 && status.activeConnections > 0 && status.tunnels === 0) {
     return {
       title: "Ищем новый маршрут",
       subtitle: "Переключаемся на резервное подключение",
@@ -394,7 +405,7 @@ function renderDiagnostics(): void {
                 .map(
                   (line) => `
                     <div class="log-line ${line.error ? "error" : ""}">
-                      <time>${line.timestamp}</time>
+                      <time>${formatTime(line.at)}</time>
                       <span>${escapeHtml(line.message)}</span>
                     </div>`,
                 )
@@ -479,22 +490,25 @@ async function saveSettings(event: Event): Promise<void> {
     return;
   }
 
-  busy = true;
-  settings = {
+  const edited: Settings = {
     workerDomain: worker.value.trim(),
     cfProxyDomain: cfProxy.value.trim(),
     lanMode: lanMode.checked,
     port: parsedPort,
   };
+  busy = true;
   renderSettings();
   try {
-    settings = await invoke<Settings>("save_settings", { settings });
+    settings = await invoke<Settings>("save_settings", { settings: edited });
     showToast("Настройки сохранены");
     window.setTimeout(() => navigate("home"), 350);
   } catch (error) {
     showToast(String(error), true);
   } finally {
     busy = false;
+    // Настройки не перерисовываются по таймеру: без этого после ошибки кнопка
+    // так и оставалась заблокированной с надписью «Сохраняю…».
+    if (view === "settings") renderSettings();
   }
 }
 
@@ -526,7 +540,7 @@ function failureLog(): string[] {
   return status.logs
     .filter(({ message }) => failure.test(message))
     .slice(-20)
-    .map(({ timestamp, message }) => `${timestamp} ${publicLogLine(message)}`);
+    .map(({ at, message }) => `${formatTime(at)} ${publicLogLine(message)}`);
 }
 
 async function copyDiagnostics(): Promise<void> {
@@ -534,7 +548,7 @@ async function copyDiagnostics(): Promise<void> {
     // Public reports exclude proxy links and secrets.
     const report = {
       application: "TGLock",
-      version: "2.0.0-beta.23",
+      version: "2.0.0-beta.24",
       running: status.running,
       activeConnections: status.activeConnections,
       tunnels: status.tunnels,

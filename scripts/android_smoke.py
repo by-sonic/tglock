@@ -205,6 +205,18 @@ def proxy_ready():
         return False
 
 
+def remove_task():
+    # What swiping the app out of Recents does: the Activity is destroyed, the
+    # process stays because of its foreground service.
+    tasks = adb("shell", "am", "stack", "list")
+    (EVIDENCE / "tasks-before-removal.txt").write_text(tasks, encoding="utf-8")
+    task = re.search(rf"taskId=(\d+): {re.escape(PACKAGE)}/", tasks)
+    assert task, "TGLock task not found"
+    adb("shell", "am", "stack", "remove", task.group(1))
+    wait_for("task removed from Recents", lambda: f": {PACKAGE}/" not in adb(
+        "shell", "am", "stack", "list"))
+
+
 def launch():
     adb("shell", "am", "start", "-W", "-n", COMPONENT, timeout=60)
     wait_for("Activity resumed", lambda: any(
@@ -260,7 +272,13 @@ def main():
     clear_foreign_dialogs()
     assert service_running() and proxy_ready(), "Proxy stopped after backgrounding"
     step("ok: still serving after 5s in background")
+    process = adb("shell", "pidof", PACKAGE)
+    remove_task()
+    time.sleep(5)
+    assert service_running() and proxy_ready(), "Proxy died together with its Activity"
+    step("ok: still serving after removal from Recents")
     launch()
+    assert adb("shell", "pidof", PACKAGE) == process, "The process was restarted"
     press("Выключить", "before-stop")
     wait_for("foreground service after Stop", lambda: not service_running())
     wait_for("Rust listener after Stop", lambda: not proxy_ready())
@@ -271,7 +289,7 @@ def main():
     adb("shell", "am", "force-stop", PACKAGE)
     launch()
     assert not service_running() and not proxy_ready(), "Proxy silently restarted after force-stop"
-    RESULT["lifecycle"] = "passed: Start, background 5s, Stop, restart, force-stop"
+    RESULT["lifecycle"] = "passed: Start, background 5s, removal from Recents, Stop, restart, force-stop"
 
 
 try:

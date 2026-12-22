@@ -280,7 +280,7 @@ fn generate_relay_init(protocol_tag: [u8; 4], dc_index: i16) -> [u8; INIT_LEN] {
     loop {
         let mut init = [0; INIT_LEN];
         OsRng.fill_bytes(&mut init);
-        if is_reserved_init(&init) {
+        if is_reserved_opening(&init) {
             continue;
         }
 
@@ -301,16 +301,29 @@ fn generate_relay_init(protocol_tag: [u8; 4], dc_index: i16) -> [u8; INIT_LEN] {
     }
 }
 
-fn is_reserved_init(init: &[u8; INIT_LEN]) -> bool {
-    init[0] == 0xef
-        || &init[..4] == b"HEAD"
-        || &init[..4] == b"POST"
-        || &init[..4] == b"GET "
-        || &init[..4] == b"OPTI"
-        || init[..4] == [0xee; 4]
-        || init[..4] == [0xdd; 4]
-        || init[..4] == [0x16, 0x03, 0x01, 0x02]
-        || init[4..8] == [0; 4]
+/// Начинается ли поток так, как obfuscated2 начинаться не может.
+///
+/// Клиент выбирает случайный init заново, если тот похож на другой протокол, так
+/// что по этим байтам протоколы различимы ещё до полных 64 байт:
+/// <https://core.telegram.org/mtproto/mtproto-transports#transport-obfuscation>
+pub fn is_reserved_opening(start: &[u8]) -> bool {
+    const RESERVED: [[u8; 4]; 7] = [
+        *b"HEAD",
+        *b"POST",
+        *b"GET ",
+        *b"OPTI",
+        INTERMEDIATE,
+        PADDED_INTERMEDIATE,
+        [0x16, 0x03, 0x01, 0x02],
+    ];
+    start.first() == Some(&0xef)
+        || RESERVED.iter().any(|prefix| start.starts_with(prefix))
+        || start.get(4..8) == Some(&[0; 4])
+}
+
+/// Расшифровывается ли init собственным ключом в известный транспорт MTProto.
+pub fn is_transport_init(init: &[u8; INIT_LEN]) -> bool {
+    PacketSplitter::from_init(init).framing.is_some()
 }
 
 fn build_crypto_context(
@@ -489,6 +502,12 @@ fn packet_len(framing: Framing, plain: &[u8]) -> PacketLen {
 #[cfg(test)]
 pub(crate) fn test_client_init(secret: &[u8; 16], dc_index: i16) -> [u8; INIT_LEN] {
     tests::generate_client_init(secret, PADDED_INTERMEDIATE, dc_index)
+}
+
+/// An init without a proxy secret, as a SOCKS5 client sends it.
+#[cfg(test)]
+pub(crate) fn test_relay_init(dc_index: i16) -> [u8; INIT_LEN] {
+    generate_relay_init(PADDED_INTERMEDIATE, dc_index)
 }
 
 /// One end of an obfuscated2 stream, built the way the real peer builds it.
@@ -835,7 +854,7 @@ mod tests {
         // A relay init that starts with an HTTP verb or a protocol tag would be
         // misread by Telegram's frontend.
         for _ in 0..2_000 {
-            assert!(!is_reserved_init(&generate_relay_init(ABRIDGED, 2)));
+            assert!(!is_reserved_opening(&generate_relay_init(ABRIDGED, 2)));
         }
     }
 

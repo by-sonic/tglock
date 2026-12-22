@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite;
@@ -78,7 +78,9 @@ pub struct Stats {
 /// Число повторов при этом не теряется — оно в счётчике `blocked`.
 #[derive(Default)]
 struct Events {
-    pending: VecDeque<String>,
+    /// С моментом события: окно забирает их позже, а после трея или фона на
+    /// Android — намного позже.
+    pending: VecDeque<(SystemTime, String)>,
     // FIFO of recent distinct messages, independent from the consumer queue.
     // Once full, evict the oldest entry rather than silencing all future logs.
     seen: VecDeque<String>,
@@ -148,11 +150,17 @@ impl Stats {
         if events.pending.len() == EVENT_LIMIT {
             events.pending.pop_front();
         }
-        events.pending.push_back(message);
+        events.pending.push_back((SystemTime::now(), message));
     }
 
     /// Забрать накопившиеся события. Показывает их GUI или CLI — тот, кто есть.
     pub fn drain_events(&self) -> Vec<String> {
+        let events = self.drain_timed_events().into_iter();
+        events.map(|(_, message)| message).collect()
+    }
+
+    /// То же вместе с моментом, когда событие случилось.
+    pub fn drain_timed_events(&self) -> Vec<(SystemTime, String)> {
         self.events.lock().unwrap().pending.drain(..).collect()
     }
 
@@ -250,18 +258,15 @@ impl Stats {
     }
 
     pub fn set_worker_domain(&self, domain: &str) {
-        let domains = domain
-            .split([',', ';', ' '])
-            .filter(|value| !value.trim().is_empty())
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        let result = self.transport.set_worker_domains(&domains);
+        let result = self
+            .transport
+            .set_worker_domains(&crate::transport::domain_list(domain));
         // Молчание здесь неотличимо от «воркер работает»: пока строка не
         // попадала в список маршрутов, об этом не сообщалось ничем, и человек
         // считал резервный маршрут настроенным (by-sonic/tglock#50).
         for rejected in &result.rejected {
             self.note(format!(
-                "Cloudflare Worker «{rejected}» не похож на имя хоста — маршрут не добавлен.                  Нужно только имя, без https:// и без косой черты: example.workers.dev"
+                "Cloudflare Worker «{rejected}» не похож на имя хоста — маршрут не добавлен. Нужно только имя, без https:// и без косой черты: example.workers.dev"
             ));
         }
         for accepted in &result.accepted {
@@ -271,15 +276,12 @@ impl Stats {
 
     /// Свои домены на Cloudflare для CF-прокси (`kwsN.<домен>`, docs/CF_PROXY.md).
     pub fn set_cf_proxy_domain(&self, domain: &str) {
-        let domains = domain
-            .split([',', ';', ' '])
-            .filter(|value| !value.trim().is_empty())
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        let result = self.transport.set_cf_proxy_domains(&domains);
+        let result = self
+            .transport
+            .set_cf_proxy_domains(&crate::transport::domain_list(domain));
         for rejected in &result.rejected {
             self.note(format!(
-                "CF-прокси «{rejected}» не похож на имя домена — маршрут не добавлен.                  Нужен только домен, без https:// и без kws: example.com"
+                "CF-прокси «{rejected}» не похож на имя домена — маршрут не добавлен. Нужен только домен, без https:// и без kws: example.com"
             ));
         }
         for accepted in &result.accepted {
@@ -367,15 +369,16 @@ where
                             s.active.fetch_sub(1, Ordering::Relaxed);
                         });
                     }
-                    // A queued client can disappear before accept. Ending the
-                    // listener here also stops Android's foreground service.
-                    Err(error) if matches!(
-                        error.kind(),
-                        ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset
-                            | ErrorKind::Interrupted | ErrorKind::WouldBlock
-                            | ErrorKind::TimedOut | ErrorKind::NetworkUnreachable
-                            | ErrorKind::NetworkDown | ErrorKind::HostUnreachable
-                    ) => {
+                    // The socket itself is unusable; retrying cannot help.
+                    Err(error) if error.kind() == ErrorKind::InvalidInput => {
+                        break Err(format!("Accept failed: {error}"));
+                    }
+                    // Everything else passes: a queued client disappeared, the
+                    // network went down, or the process ran out of descriptors
+                    // (EMFILE has no ErrorKind of its own, so an allow-list
+                    // missed it). Ending the listener here switches the proxy
+                    // off for everyone and stops Android's foreground service.
+                    Err(error) => {
                         stats.note(format!("Временная ошибка приёма подключения, повторяем: {error}"));
                         // Bound retry frequency even if the OS keeps returning errors.
                         tokio::select! {
@@ -385,7 +388,6 @@ where
                             }
                         }
                     }
-                    Err(error) => break Err(format!("Accept failed: {error}")),
                 }
             }
             _ = shutdown_rx.changed() => break Ok(()),
@@ -427,7 +429,7 @@ async fn handle(
 ///
 /// A SOCKS5 greeting starts with `0x05` — but so does one in every 256 MTProto
 /// init packets, because the client fills those 64 bytes at random and
-/// `mtproto::is_reserved_init` only avoids `0xef`, `0xee`, `0xdd`, HTTP verbs
+/// `mtproto::is_reserved_opening` only avoids `0xef`, `0xee`, `0xdd`, HTTP verbs
 /// and the TLS record header. Deciding on the first byte alone therefore sends
 /// roughly one connection in 256 down the SOCKS5 path, where it dies. From the
 /// outside that looks exactly like Telegram sending messages every other try.
@@ -525,34 +527,82 @@ async fn handle_socks5(
         return Err("LAN mode only permits Telegram destinations".into());
     }
 
-    // success reply
-    s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x04, 0x38])
-        .await?;
-
-    if let Destination::DataCentre(ip) = destination {
-        // Read 64-byte obfuscated2 init → extract real DC
-        let mut init = [0u8; 64];
-        s.read_exact(&mut init).await?;
-
-        let (dc, media) = dc_from_init(&init)
-            .unwrap_or_else(|| (crate::telegram_net::dc_from_ip(ip).unwrap_or(2), false));
-
-        stats.note_dc(dc);
-
-        let r = ws_tunnel(s, dc, media, &init, None, stats).await;
-
-        if r.is_err() {
-            stats.ws_failures.fetch_add(1, Ordering::Relaxed);
-        }
-        r?;
-    } else {
-        let remote = tokio::time::timeout(IO_TIMEOUT, connect_direct(&addr, port, allow_direct))
-            .await
-            .map_err(|_| "direct connection timeout")??;
-        let _ = remote.set_nodelay(true);
+    let Destination::DataCentre(ip) = destination else {
+        // Connect first: a success reply sent in advance would turn a refused
+        // destination into a connection that opens and then breaks.
+        let remote = match connect_direct(&addr, port, allow_direct).await {
+            Ok(remote) => remote,
+            Err(error) => {
+                write_socks_reply(&mut s, 0x04).await?;
+                return Err(error);
+            }
+        };
+        write_socks_reply(&mut s, 0x00).await?;
         tcp_relay(s, remote).await;
+        return Ok(());
+    };
+
+    // What the client speaks is only known once it has been told to go ahead.
+    write_socks_reply(&mut s, 0x00).await?;
+    let init = match tokio::time::timeout(IO_TIMEOUT, read_opening(&mut s)).await {
+        Ok(opening) => match opening? {
+            Opening::Init(init) => init,
+            Opening::Other(start) => {
+                let mut remote = connect_direct(&addr, port, allow_direct).await?;
+                remote.write_all(&start).await?;
+                tcp_relay(s, remote).await;
+                return Ok(());
+            }
+        },
+        Err(_) => {
+            stats.note_silent_client(peer, "открыл SOCKS5 и не прислал MTProto-init");
+            return Err("MTProto init timeout".into());
+        }
+    };
+
+    let (dc, media) = dc_from_init(&init)
+        .unwrap_or_else(|| (crate::telegram_net::dc_from_ip(ip).unwrap_or(2), false));
+    stats.note_dc(dc);
+    let result = ws_tunnel(s, dc, media, &init, None, stats).await;
+    if result.is_err() {
+        stats.ws_failures.fetch_add(1, Ordering::Relaxed);
     }
-    Ok(())
+    result
+}
+
+/// Первые байты SOCKS5-клиента, который попросил адрес Telegram.
+#[derive(Debug, Eq, PartialEq)]
+enum Opening {
+    /// obfuscated2: заворачивается в туннель.
+    Init([u8; INIT_LEN]),
+    /// Что-то другое. На адресах Telegram живёт и обычный HTTPS (t.me,
+    /// telegram.org), и браузер с SOCKS5 просит их по IP. В туннеле такой поток
+    /// ломался и заодно отправлял на паузу рабочий маршрут дата-центра.
+    Other(Vec<u8>),
+}
+
+async fn read_opening<S>(stream: &mut S) -> std::io::Result<Opening>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut opening = [0; INIT_LEN];
+    let mut length = 0;
+    while length < INIT_LEN {
+        match stream.read(&mut opening[length..]).await? {
+            0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            read => length += read,
+        }
+        // Другие протоколы не обязаны прислать 64 байта сразу, поэтому они
+        // узнаются по началу, с которого init начинаться не может.
+        if crate::mtproto::is_reserved_opening(&opening[..length]) {
+            return Ok(Opening::Other(opening[..length].to_vec()));
+        }
+    }
+    Ok(if crate::mtproto::is_transport_init(&opening) {
+        Opening::Init(opening)
+    } else {
+        Opening::Other(opening.to_vec())
+    })
 }
 
 /// Открыть прямое соединение по адресу, который назвал клиент.
@@ -563,6 +613,18 @@ async fn handle_socks5(
 /// `127.0.0.1` или `192.168.0.1` сделал бы TGLock дверью во внутреннюю сеть
 /// этой машины.
 async fn connect_direct(
+    address: &str,
+    port: u16,
+    allow_direct: bool,
+) -> Result<TcpStream, Box<dyn std::error::Error + Send + Sync>> {
+    let remote = tokio::time::timeout(IO_TIMEOUT, dial_direct(address, port, allow_direct))
+        .await
+        .map_err(|_| "direct connection timeout")??;
+    let _ = remote.set_nodelay(true);
+    Ok(remote)
+}
+
+async fn dial_direct(
     address: &str,
     port: u16,
     allow_direct: bool,
@@ -1148,13 +1210,10 @@ fn tunnel_broke(
     message.into()
 }
 
-async fn tcp_relay(a: TcpStream, b: TcpStream) {
-    let (mut ar, mut aw) = tokio::io::split(a);
-    let (mut br, mut bw) = tokio::io::split(b);
-    tokio::select! {
-        _ = tokio::io::copy(&mut ar, &mut bw) => {}
-        _ = tokio::io::copy(&mut br, &mut aw) => {}
-    }
+/// Each direction ends on its own: a client that has finished sending still
+/// waits for the answer.
+async fn tcp_relay(mut a: TcpStream, mut b: TcpStream) {
+    let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
 }
 
 #[cfg(test)]
@@ -1557,6 +1616,46 @@ mod tests {
         assert_eq!(stats.active.load(Ordering::Relaxed), 0);
     }
 
+    /// macOS gives an application started from Finder 256 descriptors. When they
+    /// run out, `accept` fails until some connection closes; treating that as
+    /// fatal switched the proxy off for everyone, for good.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn running_out_of_descriptors_does_not_stop_the_listener() {
+        const EMFILE: i32 = 24;
+        const ENFILE: i32 = 23;
+        let listener = bind(ListenConfig::loopback(0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stats = Stats::new();
+        let server_stats = stats.clone();
+        let server = tokio::spawn(async move {
+            let mut failures = vec![EMFILE, ENFILE];
+            let listener = &listener;
+            serve_with_accept(server_stats, false, || {
+                let failure = failures.pop();
+                async move {
+                    match failure {
+                        Some(code) => Err(std::io::Error::from_raw_os_error(code)),
+                        None => listener.accept().await,
+                    }
+                }
+            })
+            .await
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut reply = [0; 2];
+        tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut reply))
+            .await
+            .expect("the listener must outlive a descriptor shortage")
+            .unwrap();
+        assert_eq!(reply, [0x05, 0x00]);
+
+        stats.stop();
+        server.await.unwrap().unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn stop_interrupts_the_accept_retry_delay() {
         let stats = Stats::new();
@@ -1831,6 +1930,110 @@ mod tests {
         let mut echoed = [0; 5];
         client.read_exact(&mut echoed).await.unwrap();
         assert_eq!(&echoed, b"hello");
+
+        stats.stop();
+        let _ = server.await.unwrap();
+    }
+
+    /// A client may finish sending and still wait for the answer.
+    #[tokio::test]
+    async fn a_direct_relay_delivers_the_answer_after_the_client_stops_sending() {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut stream, _) = origin.accept().await.unwrap();
+            let mut request = Vec::new();
+            stream.read_to_end(&mut request).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            stream.write_all(b"answer to ").await.unwrap();
+            stream.write_all(&request).await.unwrap();
+        });
+
+        let stats = Stats::new();
+        let (port, server) = start_proxy(stats.clone(), true).await;
+        let request = socks5_ipv4_request(0x01, [127, 0, 0, 1], origin_port);
+        let (mut client, _) = socks5_exchange(port, &request).await;
+        client.write_all(b"hello").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut answer = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut answer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer, b"answer to hello");
+
+        stats.stop();
+        let _ = server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_direct_connection_is_not_reported_as_success() {
+        // Bound and dropped: nothing listens on this port.
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+
+        let stats = Stats::new();
+        let (port, server) = start_proxy(stats.clone(), true).await;
+        let request = socks5_ipv4_request(0x01, [127, 0, 0, 1], closed_port);
+        let (_client, reply) = socks5_exchange(port, &request).await;
+        assert_ne!(reply[1], 0x00, "the destination refused the connection");
+
+        stats.stop();
+        let _ = server.await.unwrap();
+    }
+
+    /// t.me and telegram.org live on Telegram addresses too, and a browser asks
+    /// for them by IP. Only obfuscated2 may enter the tunnel.
+    #[tokio::test]
+    async fn only_an_mtproto_init_is_taken_for_mtproto() {
+        async fn opening(parts: &[&[u8]]) -> Opening {
+            let (mut client, mut server) = tokio::io::duplex(1024);
+            let reader = tokio::spawn(async move { read_opening(&mut server).await });
+            for part in parts {
+                client.write_all(part).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            // The client keeps the connection open and waits for an answer.
+            let opening = tokio::time::timeout(Duration::from_secs(5), reader).await;
+            opening
+                .expect("a short request must not stall")
+                .unwrap()
+                .unwrap()
+        }
+
+        let init = crate::mtproto::test_relay_init(-4);
+        assert_eq!(opening(&[&init]).await, Opening::Init(init));
+        assert_eq!(
+            opening(&[&init[..3], &init[3..]]).await,
+            Opening::Init(init)
+        );
+
+        let http = b"GET / HTTP/1.1\r\nHost: t.me\r\n\r\n";
+        assert!(http.len() < INIT_LEN);
+        assert_eq!(opening(&[http]).await, Opening::Other(http.to_vec()));
+
+        let mut tls = [0x5a; INIT_LEN];
+        tls[..5].copy_from_slice(&[0x16, 0x03, 0x01, 0x00, 0xf5]);
+        assert_eq!(opening(&[&tls]).await, Opening::Other(tls.to_vec()));
+    }
+
+    /// The MTProto path has always given up on such a client; the SOCKS5 path
+    /// kept the connection for ever.
+    #[tokio::test]
+    async fn a_socks5_client_that_never_sends_its_init_is_let_go() {
+        let stats = Stats::new();
+        let (port, server) = start_proxy(stats.clone(), false).await;
+        let request = socks5_ipv4_request(0x01, [149, 154, 167, 51], 443);
+        let (mut client, reply) = socks5_exchange(port, &request).await;
+        assert_eq!(reply[1], 0x00);
+        // Only now: with the clock paused earlier, the handshake itself expires.
+        tokio::time::pause();
+
+        let mut rest = [0; 1];
+        let closed = tokio::time::timeout(IO_TIMEOUT * 3, client.read(&mut rest)).await;
+        assert_eq!(closed.expect("a silent client must be dropped").unwrap(), 0);
+        assert_eq!(stats.silent_clients.load(Ordering::Relaxed), 1);
 
         stats.stop();
         let _ = server.await.unwrap();
