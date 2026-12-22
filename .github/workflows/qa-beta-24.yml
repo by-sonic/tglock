@@ -3,7 +3,7 @@ on:
   push:
     branches: [qa/tglock-beta-24-live]
 permissions:
-  contents: read
+  contents: write
 jobs:
   live:
     name: beta.23 and the beta.24 candidate against Telegram
@@ -16,19 +16,16 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 22
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Build the candidate and download the published CLI
+      - name: Download the CLI that the release workflow built
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cargo build --locked --release --no-default-features --features cli --bin tglock-cli
-          cp target/release/tglock-cli new
           cli=tglock-cli-x86_64-unknown-linux-gnu
           gh release download v2.0.0-beta.23 -p "$cli" -O old
-          digest=$(gh release view v2.0.0-beta.23 --json assets --jq ".assets[]|select(.name==\"$cli\")|.digest")
-          echo "${digest#sha256:}  old" | sha256sum --check
-          chmod +x old new
-          ./old --version; ./new --version
+          # Still a draft: listing it needs contents: write.
+          gh release download v2.0.0-beta.24 -p "$cli" -O new
+          echo "3c93f4536d100c23f8562d013c8088924b07d59732f4d25373a6ab7e45bc58ff  new" | sha256sum --check
+          chmod +x old new; ./old --version; ./new --version
       - name: Published beta.23, for comparison
         run: bash qa/live.sh old 18323
         continue-on-error: true

@@ -33,7 +33,8 @@ done
 echo "HTTPS through SOCKS5:"
 for scheme in socks5h socks5; do
   code=$(curl -sS -o /dev/null -m 20 -x "$scheme://127.0.0.1:$2" -w '%{http_code}' https://t.me/ 2>"$RUNNER_TEMP/curl")
-  [[ "$code" =~ ^[23] ]]; report "https://t.me/ by $([ $scheme = socks5 ] && echo address || echo name): $code $(cat "$RUNNER_TEMP/curl")" $?
+  [[ "$code" =~ ^[23] ]]; result=$?
+  report "https://t.me/ over $scheme: $code $(cat "$RUNNER_TEMP/curl")" $result
 done
 kill -0 "$proxy"; report "the proxy is still running" $?
 echo "Log:"; grep -v 'tg://' "$log" | tail -12
