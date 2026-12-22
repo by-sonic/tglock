@@ -65,7 +65,7 @@ bundles the frontend inside a signed release APK; no development web server is
 required. CI verifies the signing certificate, that the APK is not debuggable, and
 the presence of each architecture's Rust library.
 The x86_64 build is installed on two emulators: Android 15 with WebView 124 and
-Android 17 with a recent one. The bounded smoke checks
+Android 17 with WebView 149. The bounded smoke checks
 Activity launch, process survival, and crash/ANR logs. When UIAutomator exposes
 the WebView buttons, it also checks Start, five seconds in the background, removal
 from Recents, Stop, restart, and explicit force-stop/relaunch. It verifies the

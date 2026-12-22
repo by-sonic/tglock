@@ -138,15 +138,18 @@ jobs:
     name: Android ${{ matrix.android }} emulator smoke and update
     needs: apk
     # Android 15 has WebView 124, which never tells the page about system bars.
-    # Android 17 has a recent one, which does, and which could add them twice.
+    # Android 17 has WebView 149, which does, and which could add them twice.
     strategy:
       fail-fast: false
       matrix:
         include:
           - android: 15
             api-level: 35
+          # Without these two features the graphics driver of this image aborts on
+          # every screen readback, and takes system_server down on Home.
           - android: 17
             api-level: '37.2'
+            emulator-features: -feature GLDirectMem,HasSharedSlotsHostMemoryAllocator
     runs-on: ubuntu-22.04
     timeout-minutes: 25
     steps:
@@ -177,7 +180,7 @@ jobs:
           cores: 4
           ram-size: 4096M
           disable-animations: true
-          emulator-options: -no-window -no-snapshot -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          emulator-options: -no-window -no-snapshot -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none ${{ matrix.emulator-features }}
           script: timeout 600 python3 scripts/android_smoke.py apk/current apk/update
       - uses: actions/upload-artifact@v4
         if: always()
