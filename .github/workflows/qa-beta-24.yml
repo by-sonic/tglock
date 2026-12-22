@@ -1,4 +1,4 @@
-name: Live transport check before beta.24
+name: Live transport check before beta.25
 on:
   push:
     branches: [qa/tglock-beta-24-live]
@@ -6,7 +6,7 @@ permissions:
   contents: write
 jobs:
   live:
-    name: beta.23 and the beta.24 candidate against Telegram
+    name: beta.24 and the beta.25 candidate against Telegram
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:
@@ -21,13 +21,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cli=tglock-cli-x86_64-unknown-linux-gnu
-          gh release download v2.0.0-beta.23 -p "$cli" -O old
+          gh release download v2.0.0-beta.24 -p "$cli" -O old
           # Still a draft: listing it needs contents: write.
-          gh release download v2.0.0-beta.24 -p "$cli" -O new
-          echo "3c93f4536d100c23f8562d013c8088924b07d59732f4d25373a6ab7e45bc58ff  new" | sha256sum --check
+          gh release download v2.0.0-beta.25 -p "$cli" -O new
+          echo "14808da1220ea74e5536a2a27b8dd014c905ce0a5b5c0a2c48683b17a08ec0e5  new" | sha256sum --check
           chmod +x old new; ./old --version; ./new --version
-      - name: Published beta.23, for comparison
+      - name: Published beta.24, for comparison
         run: bash qa/live.sh old 18323
         continue-on-error: true
-      - name: Candidate beta.24
+      - name: Candidate beta.25
         run: bash qa/live.sh new 18324 strict
