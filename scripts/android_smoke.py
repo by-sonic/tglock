@@ -263,6 +263,17 @@ def saved_port():
         return None
 
 
+def tap(point):
+    if point is not None:
+        adb("shell", "input", "tap", str(point[0]), str(point[1]))
+        time.sleep(1)
+
+
+def port_field(tree, value=r"\d*"):
+    return node_center(tree, lambda node: node.get("class") == "android.widget.EditText"
+                       and re.match(rf"{value}(, )?Локальный порт", node.get("text", "")))
+
+
 def save_port(port):
     """Change the port in the settings form; done only when the app wrote it."""
     deadline = time.monotonic() + 2 * VISIBLE_SECONDS
@@ -274,18 +285,21 @@ def save_port(port):
         except (subprocess.SubprocessError, ET.ParseError):
             tree = ET.Element("hierarchy")
         attempt += 1
-        field = node_center(tree, lambda node: node.get("class") == "android.widget.EditText"
-                            and node.get("text", "").isdigit())
-        point = field or label_node(tree, "Настройки", above_navigation_bar=True)
-        if point is not None:
-            adb("shell", "input", "tap", str(point[0]), str(point[1]))
-            time.sleep(2)
-        if field is not None:
+        # Android reports the field as "1080, Локальный порт SOCKS5 и MTProto".
+        field = port_field(tree)
+        if field is None:
+            tap(label_node(tree, "Настройки", above_navigation_bar=True))
+        elif port_field(tree, str(port)) is None:
+            tap(field)
             adb("shell", "input", "keyevent", "KEYCODE_MOVE_END", *["KEYCODE_DEL"] * 5)
             adb("shell", "input", "text", str(port))
-            # Enter submits the form; the keyboard may cover its button.
             adb("shell", "input", "keyevent", "KEYCODE_ENTER")
-            time.sleep(3)
+        else:
+            # Enter did not submit the form. Escape hides the keyboard over its button.
+            adb("shell", "input", "keyevent", "KEYCODE_ESCAPE")
+            time.sleep(1)
+            tap(label_node(tree, "Сохранить настройки"))
+        time.sleep(2)
         if saved_port() == port:
             step(f"ok: port {port} saved in settings")
             return
@@ -326,6 +340,7 @@ def main():
     current, update = map(only_apk, sys.argv[1:3])
     adb("root")
     adb("wait-for-device", timeout=60)
+    assert adb("shell", "id", "-u") == "0", "The update check needs adb root"
     install(current)
     adb("shell", "pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS")
     for port in (DEFAULT_PORT, SAVED_PORT):
