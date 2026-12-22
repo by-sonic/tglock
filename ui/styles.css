@@ -898,7 +898,9 @@ input:disabled {
   font-size: 11px;
 }
 
-/* Keep actions reachable with mobile safe areas and accessibility text scaling. */
+/* Keep actions reachable on small screens and with accessibility text scaling.
+   System bars, cutout and keyboard are not handled here: on Android the page
+   ends where they begin (keepPageClearOfSystemUi in MainActivity.kt). */
 .app-shell { overflow-y: auto; }
 .home, .subpage { height: auto; min-height: 100%; }
 .connection-actions {
@@ -910,8 +912,8 @@ input:disabled {
 }
 .connection-actions .nav-button { min-height: 44px; padding: 8px 12px; }
 @media (max-width: 500px) {
-  .home { padding: max(32px, env(safe-area-inset-top)) 20px max(24px, env(safe-area-inset-bottom)); }
-  .subpage { padding-left: 20px; padding-right: 20px; padding-top: max(28px, env(safe-area-inset-top)); }
+  .home { padding: 32px 20px 24px; }
+  .subpage { padding-left: 20px; padding-right: 20px; padding-top: 28px; }
   .drag-region { display: none; }
   .share-address { overflow-wrap: anywhere; }
 }
