@@ -289,7 +289,8 @@ def port_field(tree, value=r"\d*"):
 
 def system_frame(kind):
     """Bounds of a visible system bar or keyboard, as the window manager placed it."""
-    match = re.search(rf"InsetsSource \S+ type={kind} frame=\[(\d+),(\d+)\]\[(\d+),(\d+)\] visible=true",
+    # The keyboard also has a visibleFrame between the two fields.
+    match = re.search(rf"InsetsSource \S+ type={kind} frame=\[(\d+),(\d+)\]\[(\d+),(\d+)\](?: visibleFrame=\S+)? visible=true",
                       adb("shell", "dumpsys", "window", "displays"))
     return tuple(map(int, match.groups())) if match else None
 
