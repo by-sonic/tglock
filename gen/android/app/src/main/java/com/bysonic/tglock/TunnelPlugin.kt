@@ -19,7 +19,8 @@ class TunnelPlugin(private val activity: Activity) : Plugin(activity) {
     fun setEnabled(invoke: Invoke) {
         try {
             val args = invoke.parseArgs(TunnelArgs::class.java)
-            if (args.enabled) TunnelService.start(activity) else TunnelService.stop(activity)
+            val context = activity.applicationContext
+            if (args.enabled) TunnelService.start(context) else TunnelService.stop(context)
             invoke.resolve()
         } catch (error: Exception) {
             invoke.reject(error.message ?: "Cannot change tunnel foreground service")

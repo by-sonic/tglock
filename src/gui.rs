@@ -477,46 +477,13 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("failed to build TGLock")
-        .run(|app, event| {
+        .run(|_app, _event| {
             // В macOS окно, спрятанное в трей, возвращает и клик по значку в Dock.
             #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen { .. } = event {
-                show_main_window(app);
-            }
-            if cfg!(target_os = "android") {
-                outlive_the_activity(app, &event);
+            if let tauri::RunEvent::Reopen { .. } = _event {
+                show_main_window(_app);
             }
         });
-}
-
-/// Не дать прокси на Android умереть вместе с окном.
-///
-/// Система уничтожает Activity, когда TGLock смахнули из недавних или когда ей
-/// нужна память. Tauri считает это закрытием последнего окна и завершает
-/// процесс, а с ним и прокси: уведомление исчезает, и после запуска защита
-/// выключена (by-sonic/tglock#80). Процесс держит `TunnelService`, поэтому при
-/// включённой защите выход отменяется, а окно создаётся заново, когда
-/// приложение снова откроют.
-fn outlive_the_activity(app: &tauri::AppHandle, event: &tauri::RunEvent) {
-    // До `setup` состояния ещё нет, а первое окно Tauri создаёт сам.
-    let Some(state) = app.try_state::<AppState>() else {
-        return;
-    };
-    match event {
-        // `code` есть только у выхода, о котором попросило само приложение.
-        tauri::RunEvent::ExitRequested {
-            code: None, api, ..
-        } if state.stats.running.load(Ordering::SeqCst) => api.prevent_exit(),
-        tauri::RunEvent::MainEventsCleared if app.get_webview_window("main").is_none() => {
-            if let Some(config) = app.config().app.windows.first() {
-                // Пока новой Activity нет, создать окно не на чем. Она разбудит
-                // цикл событий, и попытка повторится.
-                let _ = tauri::WebviewWindowBuilder::from_config(app, config)
-                    .and_then(|window| window.build());
-            }
-        }
-        _ => {}
-    }
 }
 
 #[cfg(desktop)]
