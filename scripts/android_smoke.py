@@ -136,24 +136,27 @@ def ui_dump(label):
     return ET.fromstring(text)
 
 
-def node_center(tree, matches):
+def node_center(tree, matches, above_navigation_bar=False):
     for node in tree.iter("node"):
         if matches(node):
             bounds = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds", ""))
             if bounds:
                 x1, y1, x2, y2 = map(int, bounds.groups())
                 if x2 > x1 and y2 > y1:
-                    return (x1 + x2) // 2, (y1 + y2) // 2
+                    # The WebView of this image reports no bottom inset, so the
+                    # system bar covers the lower half of the page's own menu
+                    # and a tap at its center goes to the Home button.
+                    return (x1 + x2) // 2, y1 + (y2 - y1) // (5 if above_navigation_bar else 2)
     return None
 
 
-def label_node(tree, label):
+def label_node(tree, label, above_navigation_bar=False):
     # Android aggregates the decorative arrow into the button's accessible
     # text (observed in the API35 CI dump). Accept only that exact suffix.
     return node_center(tree, lambda node: any(
         name in (label, f"{label} →")
         for name in (node.get("text", "").strip(), node.get("content-desc", "").strip())
-    ))
+    ), above_navigation_bar)
 
 
 def find_label(label, stage):
@@ -273,7 +276,7 @@ def save_port(port):
         attempt += 1
         field = node_center(tree, lambda node: node.get("class") == "android.widget.EditText"
                             and node.get("text", "").isdigit())
-        point = field or label_node(tree, "Настройки")
+        point = field or label_node(tree, "Настройки", above_navigation_bar=True)
         if point is not None:
             adb("shell", "input", "tap", str(point[0]), str(point[1]))
             time.sleep(2)
