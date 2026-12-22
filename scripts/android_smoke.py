@@ -278,13 +278,17 @@ def tap(point):
         time.sleep(1)
 
 
-def is_port_field(node, value=r"\d*"):
-    return (node.get("class") == "android.widget.EditText"
-            and re.match(rf"{value}(, )?Локальный порт", node.get("text", "")) is not None)
+def is_port_field(node):
+    # WebView 124 puts the value and the label into the text ("1080, Локальный
+    # порт SOCKS5 и MTProto"). WebView 149 has the element's id instead.
+    return node.get("class") == "android.widget.EditText" and (
+        node.get("resource-id") == "port"
+        or re.match(r"\d*(, )?Локальный порт", node.get("text", "")) is not None)
 
 
-def port_field(tree, value=r"\d*"):
-    return node_center(tree, lambda node: is_port_field(node, value))
+def port_field(tree, value=""):
+    return node_center(tree, lambda node: is_port_field(node)
+                       and re.match(rf"{value}(\D|$)" if value else "", node.get("text", "")))
 
 
 def system_frame(kind):
@@ -317,6 +321,31 @@ def wait_for_tree(description, stage, predicate):
     return found[0]
 
 
+def tap_until(description, target, stage, reached):
+    """Tap a node, repeating a dropped tap like press(), until the screen shows the result."""
+    deadline = time.monotonic() + VISIBLE_SECONDS
+    taps = 0
+    last_tap = 0.0
+    while time.monotonic() < deadline:
+        clear_foreign_dialogs()
+        try:
+            tree = ui_dump(stage)
+        except (subprocess.SubprocessError, ET.ParseError):
+            continue
+        if taps and reached(tree):
+            step(f"ok: {description} after {taps} tap(s)")
+            return tree
+        point = node_center(tree, target)
+        if point and (not taps or time.monotonic() - last_tap >= RETAP_AFTER_SECONDS):
+            if taps == MAX_TAPS:
+                break
+            adb("shell", "input", "tap", str(point[0]), str(point[1]))
+            taps += 1
+            last_tap = time.monotonic()
+        time.sleep(1)
+    raise AssertionError(f"{description}: no effect after {taps} tap(s)" if taps else f"{description}: nothing to tap")
+
+
 def check_page_clear_of_bars(tree, screen):
     """The page must fill the space between the bars and not reach under them."""
     page = node_bounds(tree, lambda node: node.get("class") == "android.webkit.WebView")
@@ -346,18 +375,17 @@ def check_layout():
         step(f"ok: {label} {button} is above the navigation bar at {page[3]}")
     for label, landmark in (("Диагностика", "Состояние маршрута в реальном времени"),
                             ("Настройки", "Подключение и локальная сеть")):
-        tap(label_node(ui_dump("layout-menu"), label))
-        tree = wait_for_tree(f"{label} opened", f"layout-{label}", lambda tree: label_node(tree, landmark))
+        tree = tap_until(f"{label} opened", labelled(label), f"layout-{label}",
+                         lambda tree: label_node(tree, landmark))
         screenshot(f"layout-{label}")
         page = check_page_clear_of_bars(tree, label)
         back = node_bounds(tree, labelled("Назад"))
         assert back and back[1] >= page[1] + 20 * density, f"{label}: Back {back} is under the status bar {page[1]}"
         if label == "Диагностика":
-            tap(center(back))
-            wait_for_tree("back on the home screen", "layout-menu", lambda tree: label_node(tree, "Настройки"))
+            tap_until("back on the home screen", labelled("Назад"), "layout-menu",
+                      lambda tree: label_node(tree, "Включить защиту"))
     # The settings screen is open: the keyboard must leave the port in sight.
-    tap(port_field(tree))
-    wait_for("keyboard shown", lambda: system_frame("ime"))
+    tap_until("keyboard shown", is_port_field, "layout-port", lambda tree: system_frame("ime"))
     keyboard = system_frame("ime")
     wait_for_tree("port field above the keyboard", "layout-keyboard", lambda tree: (
         field := node_bounds(tree, is_port_field)) and field[3] <= keyboard[1])
@@ -366,8 +394,8 @@ def check_layout():
     wait_for("keyboard hidden", lambda: not system_frame("ime"))
     tree = wait_for_tree("page restored after the keyboard", "layout-after-keyboard", port_field)
     check_page_clear_of_bars(tree, "after the keyboard")
-    tap(label_node(tree, "Назад"))
-    wait_for_tree("home after the settings", "layout-menu", lambda tree: label_node(tree, "Настройки"))
+    tap_until("home after the settings", labelled("Назад"), "layout-menu",
+              lambda tree: label_node(tree, "Включить защиту"))
     RESULT["layout"] = "passed: menu, diagnostics, settings and port field are clear of the bars and keyboard"
 
 
