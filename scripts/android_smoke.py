@@ -385,10 +385,16 @@ def check_layout():
             tap_until("back on the home screen", labelled("Назад"), "layout-menu",
                       lambda tree: label_node(tree, "Включить защиту"))
     # The settings screen is open: the keyboard must leave the port in sight.
-    tap_until("keyboard shown", is_port_field, "layout-port", lambda tree: system_frame("ime"))
-    keyboard = system_frame("ime")
-    wait_for_tree("port field above the keyboard", "layout-keyboard", lambda tree: (
-        field := node_bounds(tree, is_port_field)) and field[3] <= keyboard[1])
+    def keyboard_top():
+        # A keyboard without keys is only a strip over the navigation bar.
+        keyboard = system_frame("ime")
+        return keyboard[1] if keyboard and keyboard[3] - keyboard[1] >= 150 * density else None
+
+    tap_until("keyboard shown", is_port_field, "layout-port", lambda tree: keyboard_top())
+    top = keyboard_top()
+    wait_for_tree(f"page ends at the keyboard ({top}) with the port field in sight", "layout-keyboard", lambda tree: (
+        node_bounds(tree, lambda node: node.get("class") == "android.webkit.WebView")[3] == top
+        and (field := node_bounds(tree, is_port_field)) and field[3] <= top))
     screenshot("layout-keyboard")
     adb("shell", "input", "keyevent", "KEYCODE_BACK")
     wait_for("keyboard hidden", lambda: not system_frame("ime"))
@@ -469,6 +475,8 @@ def main():
     # The tall bar with three buttons, which is what covered the page's menu.
     adb("shell", "cmd", "overlay", "enable-exclusive", "--category",
         "com.android.internal.systemui.navbar.threebutton")
+    # Emulators may report a hardware keyboard, and then Android shows no other.
+    adb("shell", "settings", "put", "secure", "show_ime_with_hard_keyboard", "1")
     install(current)
     adb("shell", "pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS")
     for port in (DEFAULT_PORT, SAVED_PORT):
